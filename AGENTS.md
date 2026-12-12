@@ -85,8 +85,10 @@ Use API revision 18 (`0.1.0-preview.21` on macOS) as the tested baseline.
   rev 18 without falling back to the personal server.
 - Rex supplies the terminal environment. Use a FIFO for the launch
   config so even a kill before create cannot leave credentials on disk.
-  The receipt uses `REX_SESSION` and `REX_BLOCK` before any overrides or
-  stripping. Reset Python's ignored SIGPIPE and file-size signals before
+  Verify the block and session before accepting configuration. Since server
+  preview.23, new terminals omit `REX_SESSION`; `rex whoami --json` resolves
+  both IDs from `REX_BLOCK` (verified on preview.25, API revision 24).
+  Reset Python's ignored SIGPIPE and file-size signals before
   exec; a shell pipeline otherwise reports a broken pipe.
 - In the API, `"shell":"none"` alone still runs under a login shell. Pass
   `"login":false` as well.

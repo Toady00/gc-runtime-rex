@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import stat
+import subprocess
 import sys
 import time
 
@@ -75,7 +76,19 @@ def receive(path, receipt):
 
 def launch(path, expected_session, expected_host):
     path = Path(path)
-    receipt = {"session_id": os.environ["REX_SESSION"], "block_id": os.environ["REX_BLOCK"],
+    block = os.environ["REX_BLOCK"]
+    session = os.environ.get("REX_SESSION")
+    if session is None:
+        binary = Path(os.environ["REX_BIN_DIR"]) / "rex"
+        if not binary.is_absolute():
+            raise ValueError("missing local Rex CLI")
+        context = json.loads(subprocess.check_output(
+            [str(binary), "--autostart=false", "--timeout=2s", "whoami", "--json"], timeout=3,
+            stdin=subprocess.DEVNULL, env=dict(os.environ, REX_AUTOSTART="0")))
+        if not isinstance(context, dict) or context.get("block_id") != block:
+            raise ValueError("launcher block mismatch")
+        session = context["session_id"]
+    receipt = {"session_id": session, "block_id": block,
                "pid": os.getpid(), "ready": False}
     if receipt["session_id"] != expected_session:
         raise ValueError("launcher session mismatch")
@@ -101,5 +114,5 @@ def launch(path, expected_session, expected_host):
 if __name__ == "__main__":
     try:
         launch(*sys.argv[1:])
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         sys.exit("Rex launch hand-off failed")

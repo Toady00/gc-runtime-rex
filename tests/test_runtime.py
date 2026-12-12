@@ -854,10 +854,28 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(receipt["block_id"], "block:test")
         self.assertTrue(receipt["ready"])
 
-    def launcher(self, *, command="printf ran", updates=None, session="session:test", host=None, **config):
+    def test_launcher_resolves_block_context(self):
+        binary = self.root / "rex"
+        binary.write_text('#!/bin/sh\n[ "$*" = "--autostart=false --timeout=2s whoami --json" ] && '
+                          '[ "$REX_AUTOSTART" = 0 ] && printf "%s" "$REPLY"\n')
+        binary.chmod(0o700)
+        ids = {"block_id": "block:test", "session_id": "session:test"}
+        for reply in (ids, dict(ids, block_id="other"), dict(ids, session_id="other"), None, []):
+            with self.subTest(reply=reply):
+                env = {"REX_BLOCK": "block:test", "REX_BIN_DIR": str(self.root), "REPLY": json.dumps(reply)}
+                code, out, err, receipt = self.launcher(rex_env=env)
+                if reply == ids:
+                    self.assertEqual((code, out, err), (0, b"ran", b""))
+                    self.assertEqual(receipt["session_id"], ids["session_id"])
+                    self.assertTrue(receipt["ready"])
+                else:
+                    self.assertEqual((code, out, err, receipt), (1, b"", b"Rex launch hand-off failed\n", {}))
+
+    def launcher(self, *, command="printf ran", updates=None, session="session:test", host=None, rex_env=None, **config):
         file = self.root / f"{uuid.uuid4().hex}.handoff"
         args = [sys.executable, "-B", str(ASSETS / "gc_rex/launch.py"), str(file), session, host or machine_id()]
-        env = {"DROP": "set", "REX_SESSION": "session:test", "REX_BLOCK": "block:test"}
+        env = {"DROP": "set", **(rex_env if rex_env is not None else
+                                 {"REX_SESSION": "session:test", "REX_BLOCK": "block:test"})}
         p = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             data = dict(uid=os.getuid(), work_dir=str(self.root), env=updates or {}, command=command)
