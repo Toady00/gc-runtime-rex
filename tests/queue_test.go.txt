@@ -1,0 +1,192 @@
+// Loaded only through acceptance.py's Go overlay into gc's cmd/gc package.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/nudgequeue"
+	"github.com/gastownhall/gascity/internal/runtime"
+	sessionexec "github.com/gastownhall/gascity/internal/runtime/exec"
+)
+
+// TestRexPackQueue runs the production handback and poller with a file store,
+// the real exec leaf and the pack. Only Rex and the poller's clock are doubles.
+func TestRexPackQueue(t *testing.T) {
+	root := os.Getenv("REX_TEST_DIR")
+	if !filepath.IsAbs(root) {
+		t.Fatal("run via tests/acceptance.py")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(name string) []byte {
+		buf, err := os.ReadFile(filepath.Join(root, name))
+		check(err)
+		return buf
+	}
+	write := func(name string, buf []byte) { check(os.WriteFile(filepath.Join(root, name), buf, 0600)) }
+	backend := func(screen string, want ...string) {
+		t.Helper()
+		var data map[string]any
+		check(json.Unmarshal(read("backend.json"), &data))
+		blocks := data["blocks"].(map[string]any)
+		if len(blocks) != 1 {
+			t.Fatalf("got %d blocks", len(blocks))
+		}
+		for _, block := range blocks {
+			b := block.(map[string]any)
+			var got []string
+			pastes, _ := b["paste"].([]any)
+			for _, text := range pastes {
+				got = append(got, text.(string))
+			}
+			keys, _ := b["keys"].([]any)
+			if !slices.Equal(got, want) || len(keys) != len(want) {
+				t.Fatalf("pastes %q, keys %v, want %q with one Enter each", got, keys, want)
+			}
+			for _, key := range keys {
+				if key.(map[string]any)["key"] != "enter" {
+					t.Fatal(key)
+				}
+			}
+			b["screen"] = screen
+		}
+		buf, err := json.Marshal(data)
+		check(err)
+		write("backend.json", buf)
+	}
+	h := newLaunchHarness(t)
+	name := h.info.SessionName
+	sp := sessionexec.NewSeamBackedForCity(filepath.Join(root, "runtime"), "test", h.dir)
+	cfg := runtime.Config{WorkDir: h.dir, Command: "receiver", Env: h.startEnv(t),
+		Nudge: "first", ReadyPromptPrefix: "❯ ", AcceptStartupDialogs: new(bool), SessionSetup: []string{"touch ready"}}
+	// A failed identity write stands only when the seeded value reads back.
+	write("fail-set-meta", nil)
+	check(sp.Start(t.Context(), name, cfg))
+	t.Cleanup(func() { check(sp.Stop(name)) })
+	check(os.Remove(filepath.Join(root, "fail-set-meta")))
+	_, err := os.Stat(filepath.Join(h.dir, "ready"))
+	check(err)
+	handback := func() {
+		check(queueStartupNudgeHandback(h.dir, nil, sp, h.info, name, "", true, time.Now()))
+	}
+	handback()
+	handback()
+	first := h.turnID(t, "first")
+	if len(h.state(t).Pending) != 1 {
+		t.Fatal("expected one handback")
+	}
+	backend("Trust this folder?")
+	before := time.Now()
+	h.pass(t, sp)
+	pending := h.state(t).Pending
+	if len(pending) != 1 || pending[0].Attempts != 0 || pending[0].DeliverAfter.Before(before.Add(15*time.Second)) {
+		t.Fatalf("expected uncharged dialog backoff, got %+v", pending)
+	}
+	calls := func() int { return strings.Count(string(read("ops")), "nudge "+name+" ") }
+	h.pass(t, sp)
+	if calls() != 1 {
+		t.Fatalf("expected one nudge during backoff, ops: %s", read("ops"))
+	}
+	// More than the charged retry limit must not dead-letter a draft.
+	backend("❯ unfinished draft")
+	for range 6 {
+		makeQueuedNudgesDue(t, h.dir)
+		h.pass(t, sp)
+		state := h.state(t)
+		if len(state.Pending) != 1 || state.Pending[0].Attempts != 0 || len(state.Dead) != 0 {
+			t.Fatalf("draft charged the turn: %+v", state)
+		}
+	}
+	if calls() != 7 {
+		t.Fatalf("expected six draft refusals after the dialog, ops: %s", read("ops"))
+	}
+	backend("❯ ")
+	makeQueuedNudgesDue(t, h.dir)
+	write("fail-get-meta", nil)
+	h.pass(t, sp)
+	backend("❯ ")
+	if pending := h.state(t).Pending; len(pending) != 1 || pending[0].ID != first || pending[0].Attempts != 0 {
+		t.Fatalf("unreadable launch lost the turn: %+v", pending)
+	}
+	check(os.Remove(filepath.Join(root, "fail-get-meta")))
+	makeQueuedNudgesDue(t, h.dir)
+	later := newQueuedNudgeWithOptions(h.target.agentKey(), "later", nudgequeue.SourceSubmit, time.Now(), queuedNudgeOptionsFromTarget(h.target))
+	check(enqueueQueuedNudge(h.dir, later))
+	h.pass(t, sp)
+	backend("❯ ", "first")
+	h.pass(t, sp)
+	h.pass(t, sp)
+	backend("❯ ", "first", "later")
+	if len(h.state(t).Pending) != 0 || len(h.state(t).InFlight) != 0 || len(h.state(t).Dead) != 0 {
+		t.Fatal("turns not acked")
+	}
+	relaunch := func(text string) {
+		cfg.Env[runtime.InstanceTokenEnv] = "token-" + text
+		cfg.Nudge = text
+		check(sp.(interface {
+			Relaunch(context.Context, string, runtime.Config) error
+		}).Relaunch(t.Context(), name, cfg))
+		handback()
+	}
+	relaunch("superseded")
+	stale := h.turnID(t, "superseded")
+	cfg.ReadyPromptPrefix = ""
+	cfg.ProcessNames = []string{"opencode", "node", "bun"}
+	relaunch("current")
+	backend("┃\n┃\n┃\n┃  Build  GPT-5  OpenAI\n╹▀▀▀▀▀▀\ntab agents  ctrl+p commands")
+	h.pass(t, sp)
+	backend("❯ ", "current")
+	if h.deadReason(t, stale) != nudgequeue.StaleLaunchReason {
+		t.Fatal("superseded turn was not dropped as stale-launch")
+	}
+	write("fail-set-meta", nil)
+	write("fail-get-meta", nil)
+	cfg.Nudge = "must not queue"
+	if err := sp.(interface {
+		Relaunch(context.Context, string, runtime.Config) error
+	}).Relaunch(t.Context(), name, cfg); err == nil {
+		t.Fatal("unreadable failed identity write allowed launch")
+	}
+	handback()
+	if len(h.state(t).Pending) != 0 {
+		t.Fatal("failed relaunch handed back a turn")
+	}
+	check(os.Remove(filepath.Join(root, "fail-set-meta")))
+	check(os.Remove(filepath.Join(root, "fail-get-meta")))
+	check(sp.Stop(name))
+
+	// A failed handshake makes Provision run welded start. Let GC's actual
+	// negative cache expire, then recover the handshake before Launch.
+	write("fail-protocol", nil)
+	legacy := sessionexec.NewProviderForCity(filepath.Join(root, "runtime"), "test", h.dir)
+	rt, transport := legacy.Seams()
+	cfg.Nudge = "once"
+	cfg.ReadyPromptPrefix = "❯ "
+	cfg.SessionSetup = nil
+	place, err := rt.Provision(t.Context(), name, runtime.ProvisionRequest{Config: cfg})
+	check(err)
+	backend("❯ ", "once")
+	check(os.Remove(filepath.Join(root, "fail-protocol")))
+	time.Sleep(sessionexec.HandshakeRetryAfter)
+	if !transport.Capabilities().SeparableLaunch {
+		t.Fatal("handshake did not recover")
+	}
+	beforeLaunch := strings.Count(string(read("ops")), "launch "+name+" ")
+	_, err = transport.Launch(t.Context(), place, runtime.LaunchSpec{Config: cfg})
+	check(err)
+	if _, ok := legacy.TakeStartupNudgeHandback(name); ok || strings.Count(string(read("ops")), "launch "+name+" ") != beforeLaunch {
+		t.Fatal("handshake retry repeated launch or first turn")
+	}
+	backend("❯ ", "once")
+}

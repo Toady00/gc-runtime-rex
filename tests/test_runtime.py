@@ -20,7 +20,7 @@ OP = ASSETS / "gc-runtime-rex"
 sys.path.insert(0, str(ASSETS))
 from gc_rex import terminal
 from gc_rex.machine import machine_id
-from gc_rex.runtime import ARITY, EXITED_GRACE, ORPHAN_GRACE, STARTUP_NOTE, check_launch_pipe
+from gc_rex.runtime import ARITY, EXITED_GRACE, MAX_UNRESOLVED, ORPHAN_GRACE, STARTUP_NOTE, check_launch_pipe
 from gc_rex.support import Budget, Failure, Store, digest
 
 
@@ -51,6 +51,458 @@ class RuntimeTest(unittest.TestCase):
 
     def start(self, name="box", code=0, **cfg):
         return self.op("start", name, data=json.dumps(cfg).encode(), code=code)
+
+    def split(self, op, name="box", code=0, **cfg):
+        return self.op(op, name, data=json.dumps(cfg).encode(), code=code)
+
+    def test_reserved_name_and_launch_identity(self):
+        ids = {"GC_RUNTIME_EPOCH": "7", "GC_CONTINUATION_EPOCH": "3", "GC_INSTANCE_TOKEN": "first"}
+        cfg = dict(fresh_only=True, env=dict(ids, SECRET="not-persisted"), nudge="never type",
+                   pre_start=["echo prepare >> steps"], session_setup=["echo setup >> steps"])
+        self.split("provision", **cfg)
+        original = self.state_row().read_bytes()
+        self.assertNotIn(b"not-persisted", original)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertEqual(self.op("is-running", "box"), b"false\n")
+        self.assertEqual(json.loads(self.op("program-status", "box")), {"state": ""})
+        source = self.root / "prepared"
+        source.write_text("prepared")
+        self.op("copy-to", "box", str(source), "staged")
+        self.assertEqual((self.root / "staged").read_text(), "prepared")
+        self.assertEqual(self.op("list-running", ""), b"")
+        self.refusal("gone", "nudge", "box", data=b"early")
+        for key, value in ids.items():
+            self.assertEqual(self.op("get-meta", "box", key), value.encode())
+        for op in ("start", "provision"):
+            self.split(op, code=73, **cfg)
+        self.assertEqual(original, self.state_row().read_bytes())
+        self.split("launch", **cfg)
+        self.assertEqual(self.op("is-running", "box"), b"true\n")
+        self.assertEqual((self.root / "steps").read_text(), "prepare\nsetup\n")
+        self.assertNotIn("paste", self.block())
+        self.assertNotIn("keys", self.block())
+        old = set(self.backend()["blocks"])
+        for op in ("start", "provision", "launch"):
+            self.split(op, code=73, fresh_only=True, env={"GC_INSTANCE_TOKEN":"other"})
+        self.assertEqual(set(self.backend()["blocks"]), old)
+        for key, value in ids.items():
+            self.assertEqual(self.op("get-meta", "box", key), value.encode())
+            self.op("set-meta", "box", key, data=(value + "0").encode())
+        self.split("launch", env={"GC_INSTANCE_TOKEN":"second"}, nudge="also ignored")
+        self.assertTrue(old.isdisjoint(self.backend()["blocks"]))
+        self.assertEqual(len(self.backend()["blocks"]), 1)
+        self.assertNotIn("paste", self.block())
+        for key, value in zip(ids, (b"70", b"30", b"second")):
+            self.assertEqual(self.op("get-meta", "box", key), value)
+        self.op("stop", "box")
+        for key in ids:
+            self.assertEqual(self.op("get-meta", "box", key), b"")
+
+    def test_reservation_contention_stop_and_failed_launch(self):
+        p = subprocess.Popen([str(OP), "provision", "box"], env=self.env, stdin=subprocess.PIPE)
+        self.addCleanup(self.reap, p)
+        p.stdin.write(b'{"pre_start":["touch held; while [ ! -f release ]; do sleep 0.05; done"]}')
+        p.stdin.close()
+        p.stdin = None
+        until = time.monotonic() + 3
+        while not (self.root / "held").exists() and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertTrue((self.root / "held").exists())
+        for op in ("start", "provision", "launch"):
+            self.split(op, fresh_only=True, code=73)
+        (self.root / "release").touch()
+        self.assertEqual(p.wait(timeout=3), 0)
+        self.op("stop", "box")
+        self.assertFalse(list(self.state_dir().glob("*.orphan")))
+        self.split("launch", code=1)
+        self.split("provision", code=1, pre_start=["exit 1"])
+        self.split("provision", fresh_only=True)
+        self.patch_backend(new_block={"exit": {"exit_code": 1}})
+        self.split("launch", code=1)
+        self.assertEqual(self.backend()["blocks"], {})
+        self.op("stop", "box")
+
+    def test_relaunch_refuses_replaced_child(self):
+        self.split("provision")
+        self.split("launch")
+        self.patch_block(pid=202)
+        before = self.backend()
+        self.split("launch", code=1)
+        self.assertEqual(before, self.backend())
+
+    def test_split_queued_readiness(self):
+        self.split("provision")
+        self.patch_backend(new_block={"screen": "❯ ", "track_first_capture": True, "canonical": True})
+        self.split("launch", ready_prompt_prefix="agent> ", ready_delay_ms=90000)
+        self.refusal("busy", "nudge", "box", data=b"first")
+        self.op("set-meta", "box", "GC_READY_PROMPT_PREFIX", data="❯ ".encode())
+        self.patch_block(screen="Trust this folder?")
+        self.refusal("pending_interaction", "nudge", "box", data=b"first")
+        self.patch_block(screen="❯ draft")
+        self.refusal("pending_interaction", "nudge", "box", data=b"first")
+        self.assertNotIn("paste", self.block())
+        self.patch_block(screen="❯ ")
+        before = time.time()
+        self.op("nudge", "box", data=b"first")
+        self.assertGreaterEqual(self.block()["pasted_at"] - before, 0.4)
+        self.assertEqual(self.block()["paste"], ["first"])
+        self.split("launch", ready_delay_ms=1400)
+        self.op("set-meta", "box", "GC_READY_PROMPT_PREFIX", data="❯ ".encode())
+        self.refusal("busy", "nudge", "box", data=b"delayed")
+        time.sleep(1.4)
+        self.op("nudge", "box", data=b"delayed")
+        self.split("launch")
+        self.op("set-meta", "box", "GC_READY_PROMPT_PREFIX", data="❯ ".encode())
+        self.patch_block(program_status=[{"state":"idle", "owner":{"pid":999,"name":"test-agent"}}])
+        self.refusal("busy", "nudge", "box", data=b"wait")
+        self.patch_block(program_status=[{"state":"idle", "owner":{"pid":101,"name":"test-agent"}}])
+        self.op("nudge", "box", data=b"idle")
+        self.split("launch")
+        self.patch_block(canonical=False, bracketed=True)
+        self.op("nudge", "box", data=b"raw")
+        self.assertGreaterEqual(self.block()["pasted_at"] - self.block()["first_capture"], 0.4)
+
+    def test_legacy_handshake_retry(self):
+        self.start(ready_prompt_prefix="prompt> ", nudge="once")
+        self.op("protocol")
+        self.split("provision", code=73)
+        self.start(code=73, nudge="once")
+        self.assertEqual(len(self.backend()["blocks"]), 1)
+        self.assertEqual(self.block()["paste"], ["once"])
+
+    def test_prefixless_ready(self):
+        frame = "history\n┃\n┃  {}\n┃\n┃  Build  GPT-5  OpenAI\n╹▀▀▀▀▀▀▀\ntab agents  ctrl+p commands"
+        for delay, screen in ((0, frame), (0, "{}"), (150, "{}")):
+            with self.subTest(delay=delay, screen=screen):
+                self.patch_backend(new_block={"screen": screen.format(""), "canonical": bool(delay),
+                                              "track_first_capture": True})
+                self.split("provision")
+                self.split("launch", ready_delay_ms=delay, process_names=["opencode"])
+                self.op("set-meta", "box", "GC_READY_PROMPT_PREFIX", data="❯ ".encode())
+                self.patch_block(screen=screen.format("unfinished draft"))
+                self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+                self.assertNotIn("paste", self.block())
+                self.patch_block(screen=screen.format(""), post_paste_screen=screen.format("hello"))
+                before = time.monotonic()
+                self.op("nudge", "box", data=b"hello")
+                self.assertGreaterEqual(time.monotonic() - before, 0.9)
+                self.assertEqual(self.block()["paste"], ["hello"])
+                self.assertEqual(len(self.block()["keys"]), 1)
+                self.op("stop", "box")
+
+    def test_rendered_paste(self):
+        self.start(ready_prompt_prefix="❯ ")
+        cases = [("x" * 160, "x" * 130 + "\n" + "x" * 30), ("hi ", "hi"),
+                 ("one\n  two\n\nthree\n", "one\n  two\n\nthree"),
+                 ("one\ntwo\nthree", "[Pasted text #1 +2 lines]"),
+                 ("one\ntwo\nthree", "[Pasted ~3 lines]")]
+        for text, echo in cases:
+            with self.subTest(echo=echo):
+                self.patch_block(screen="❯ ", post_paste_screen="❯ " + echo + "\n? for shortcuts")
+                self.op("nudge", "box", data=text.encode())
+        self.assertEqual(self.block()["paste"], [text for text, _ in cases])
+        self.assertEqual(len(self.block()["keys"]), len(cases))
+
+    def test_changed_echo(self):
+        for echo in ("one\ntwo extra\nthree", "[Pasted text #1 +2 lines] draft", "[Pasted text #1 +9 lines]",
+                     "[Pasted text #1 +2 lines]\nTrust this folder?", "onetwothree"):
+            with self.subTest(echo=echo):
+                self.patch_backend(new_block={"screen": "❯ ", "post_paste_screen": "❯ " + echo})
+                self.start(ready_prompt_prefix="❯ ")
+                for _ in range(2):
+                    self.refusal("unconfirmed", "nudge", "box", data=b"one\ntwo\nthree")
+                self.assertEqual(self.block()["paste"], ["one\ntwo\nthree"])
+                self.assertNotIn("keys", self.block())
+                self.op("stop", "box")
+
+    def test_abandoned_reservation(self):
+        self.split("provision", env={"GC_INSTANCE_TOKEN": "owner"})
+        path = self.state_row()
+        self.split("provision", code=73)
+        self.start(code=73)
+        self.split("launch", env={"GC_INSTANCE_TOKEN": "other"}, code=73)
+        self.assertEqual(self.op("get-meta", "box", "GC_INSTANCE_TOKEN"), b"owner")
+        stale = time.time() - 600
+        os.utime(path, (stale, stale))
+        self.split("provision", code=73, fresh_only=True)
+        self.split("provision", env={"GC_INSTANCE_TOKEN": "next"})
+        self.split("launch", env={"GC_INSTANCE_TOKEN": "owner"}, code=73)
+        self.assertEqual(self.op("get-meta", "box", "GC_INSTANCE_TOKEN"), b"next")
+        os.utime(path, (stale, stale))
+        self.start()
+        self.assertEqual(len(self.backend()["blocks"]), 1)
+
+    def test_killed_create_recovery(self):
+        self.patch_backend(hold_create=True)
+        p = self.starting({})
+        until = time.monotonic() + 4
+        while not (self.root / "created").exists() and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertTrue((self.root / "created").exists())
+        p.kill()
+        p.communicate(timeout=3)
+        old = set(self.backend()["blocks"])
+        self.assertEqual(len(old), 1)
+        self.assertNotIn("pid", json.loads(self.state_row().read_bytes()))
+        self.start(code=73, fresh_only=True)
+        self.patch_backend(hold_create=False)
+        self.start()
+        self.assertTrue(old.isdisjoint(self.backend()["blocks"]))
+        self.assertEqual(len(self.backend()["blocks"]), 1)
+        self.assertFalse(list(self.state_dir().glob("*.orphan")))
+
+    def test_abandoned_ready_receipt_does_not_replace_agent(self):
+        self.start()
+        path = self.state_row()
+        row = json.loads(path.read_bytes())
+        receipt = {key: row[key] for key in ("pid", "block_id", "session_id")}
+        receipt["ready"] = True
+        path.with_name(row["launch"] + ".receipt").write_text(json.dumps(receipt))
+        row.pop("pid")
+        path.write_text(json.dumps(row))
+        before = self.backend()
+        self.patch_block(pid=999)
+        self.start(code=1)
+        self.assertEqual(self.block()["pid"], 999)
+        self.patch_backend(**before)
+        self.start(code=73)
+        self.assertEqual(self.backend(), before)
+        self.assertEqual(self.op("is-running", "box"), b"true\n")
+
+    def test_prefixless_unknown_screen_is_not_an_empty_panel(self):
+        self.split("provision")
+        self.split("launch", process_names=["opencode"])
+        for screen in ("working directory", "┃\n┃\n┃  unfinished\n┃\n┃  Build  Model\n╹▀▀▀▀",
+                       "┃\n┃  Ask anything… \"example\"\n┃\n┃  Build  Model\n╹▀▀▀▀",
+                       "┃\n┃\n┃\n┃  Build  Model\n╹▀▀▀▀\nTrust this folder?"):
+            self.patch_block(screen=screen)
+            self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+        self.assertNotIn("paste", self.block())
+        self.assertNotIn("keys", self.block())
+
+    def test_interrupt_recovery(self):
+        self.start(ready_prompt_prefix="prompt> ")
+        for i in range(2):
+            self.patch_block(lose_submit_reply=True)
+            self.refusal("unconfirmed", "nudge", "box", data=b"reminder")
+            self.patch_block(lose_submit_reply=False)
+            self.op("interrupt", "box")
+            self.refusal("unconfirmed", "nudge", "box", data=b"reminder")
+            self.op("nudge", "box", data=f"next {i}".encode())
+            self.assertFalse(json.loads(self.state_row().read_bytes()).get("unresolved_inputs"))
+        self.assertEqual(self.block()["paste"], ["reminder", "next 0", "reminder", "next 1"])
+
+    def test_full_retry_history_does_not_evict_an_uncertain_send(self):
+        self.start(ready_prompt_prefix="prompt> ")
+        row = json.loads(self.state_row().read_bytes())
+        row["unresolved_inputs"] = [digest(str(i)) for i in range(MAX_UNRESOLVED)]
+        row["input_pending"] = {"digest": digest("last"), "unsubmitted": True}
+        self.state_row().write_text(json.dumps(row))
+        self.refusal("pending_interaction", "nudge", "box", data=b"new")
+        self.refusal("unconfirmed", "nudge", "box", data=b"0")
+        self.assertNotIn("paste", self.block())
+        self.op("interrupt", "box")
+        self.refusal("unconfirmed", "nudge", "box", data=b"0")
+        self.refusal("unconfirmed", "nudge", "box", data=b"last")
+        self.op("nudge", "box", data=b"new")
+        self.op("nudge", "box", data=b"0")
+        self.assertEqual(self.block()["paste"], ["new", "0"])
+
+    def test_legacy_prefixless_delay(self):
+        self.patch_backend(new_block={"screen": "", "canonical": True, "post_paste_screen": "hello"})
+        self.start(nudge="hello", ready_delay_ms=100)
+        self.assertEqual(self.block()["paste"], ["hello"])
+        self.assertEqual(len(self.block()["keys"]), 1)
+        self.patch_block(screen="", post_paste_screen="next")
+        self.op("nudge", "box", data=b"next")
+        self.assertEqual(self.block()["paste"], ["hello", "next"])
+
+    def test_legacy_pending_recovery(self):
+        self.start(ready_prompt_prefix="prompt> ")
+        for marker in (True, "unsubmitted"):
+            row = json.loads(self.state_row().read_bytes())
+            self.state_row().write_text(json.dumps(dict(row, input_pending=marker)))
+            self.refusal("unconfirmed", "nudge", "box", data=b"unknown")
+            self.op("interrupt", "box")
+            self.patch_block(screen="prompt> draft")
+            self.refusal("pending_interaction", "nudge", "box", data=b"new")
+            self.patch_block(screen="prompt> ")
+            self.op("nudge", "box", data=b"new")
+        self.assertEqual(self.block()["paste"], ["new", "new"])
+
+    def refusal(self, word, *args, data=b""):
+        out = self.op(*args, data=data, code=80)
+        self.assertEqual(out, ('{"outcome":"' + word + '"}\n').encode())
+
+    def test_driving_outcomes(self):
+        self.start()
+        for args in (("nudge", "box"), ("interrupt", "box"), ("send-keys", "box", "Esc"),
+                     ("clear-scrollback", "box")):
+            with self.subTest(args=args):
+                self.patch_backend(error=4)
+                self.refusal("unavailable", *args, data=b"secret")
+                self.patch_backend(error=0)
+                self.patch_block(exit={"exit_code": 0})
+                self.refusal("gone", *args, data=b"secret")
+                self.patch_block(exit=None)
+        self.assertNotIn("paste", self.block())
+        self.assertNotIn("keys", self.block())
+        self.assertNotIn("screen", self.block())
+        self.refusal("rejected", "nudge", "box", data=b"secret\x1b")
+        self.refusal("rejected", "nudge", "box", data=b"\xff")
+        self.refusal("rejected", "send-keys", "box", "Enter", "unknown")
+        self.assertNotIn("keys", self.block())
+
+    def test_initial_draft_guard(self):
+        self.patch_backend(new_block={"screen": "❯ my unfinished text\n"})
+        self.start(ready_prompt_prefix="❯ ", nudge="secret")
+        self.assertTrue(self.op("get-meta", "box", STARTUP_NOTE))
+        for screen in ("❯ draft", "❯ \nwrapped text", "❯ Try a suggestion", "❯ │draft│", "❯ │",
+                       "other> ", "❯ draft\n› ", "❯ draft\n● ", "unknown", ""):
+            with self.subTest(screen=screen):
+                self.patch_block(screen=screen)
+                self.refusal("pending_interaction", "nudge", "box", data=b"secret")
+        self.patch_block(screen="❯ ", program_status=[{"state": "working", "owner": {"pid": 101, "name": "test-agent"}}])
+        self.refusal("busy", "nudge", "box", data=b"secret")
+        self.assertNotIn("paste", self.block())
+        self.assertNotIn("keys", self.block())
+        self.patch_block(program_status=[], post_paste_screen="❯ secret + human draft")
+        self.refusal("unconfirmed", "nudge", "box", data=b"secret")
+        self.assertNotIn("keys", self.block())
+
+    def test_placeholder_styles(self):
+        # Rex preview.25 format(extra_cursor=true), including its CRLF
+        # padding and final cursor position in the active 50-row screen.
+        codex = "Improve documentation in @filename"
+        gemini = "Type your message or @path/to/file"
+        claude = 'Try "write a test for <filepath>"'
+        dim = "\x1b[0m\x1b[2m"
+        reset = "\x1b[0m"
+        reverse = reset + "\x1b[7m"
+        for prefix, left, text, styled, right, col in (
+            ("› ", "› ", codex, dim + codex, "", 3),
+            ("> ", "│ > ", gemini, dim + "\x1b[38;5;245m" + gemini, " │", 5),
+            ("> ", "│ > ", "  " + gemini, reverse + " " + reset + "\x1b[38;2;175;175;175m " + gemini, " │", 5),
+            ("❯ ", "❯\u00a0", claude, dim + claude, "", 3),
+            ("❯ ", "❯\u00a0", claude, reverse + "T" + dim + claude[1:], "", 3),
+        ):
+            with self.subTest(styled=styled):
+                self.split("provision")
+                self.split("launch", ready_prompt_prefix=prefix)
+                try:
+                    screen = left + text + right + "\n"
+                    vt = left + styled + reset + right + "\r\n" * 49 + f"\x1b[1;{col}H"
+                    plain = screen.rstrip("\n") + "\r\n" * 49 + f"\x1b[1;{col}H"
+                    self.patch_block(screen=screen, vt=plain)
+                    self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+                    self.assertNotIn("paste", self.block())
+                    self.patch_block(vt=vt, post_paste_screen=left + "hello" + right)
+                    self.op("nudge", "box", data=b"hello")
+                    self.assertEqual(self.block()["paste"], ["hello"])
+                    self.assertEqual([key["key"] for key in self.block()["keys"]], ["enter"])
+                finally:
+                    self.op("stop", "box")
+
+    def test_placeholder_guard(self):
+        self.start(ready_prompt_prefix="› ")
+        text = "Improve documentation in @filename"
+        plain = "› " + text
+        dim = "› \x1b[0m\x1b[2m" + text + "\x1b[0m"
+        end = "\r\n" * 49 + "\x1b[1;3H"
+        self.patch_block(screen=plain)  # format unavailable
+        self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+        for body in (plain, dim.replace("Improve", "Improve\x1b[0m"),
+                     dim.replace("Improve", "\x1b[0mI\x1b[2mmprove"),
+                     dim.replace("[2m", "[38;5;2m"), dim.replace("[2m", "[38;2;128;128;128m"),
+                     dim + " typed", dim + "\r\nTrust this folder?", dim.replace(text, "my draft")):
+            with self.subTest(body=body):
+                self.patch_block(screen=plain, vt=body + end)
+                self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+        for cursor in ("", "\x1b[1;4H", "\x1b[2;3H", "\x1b[1;3H\x1b[1;6H"):
+            self.patch_block(vt=dim + "\r\n" * 49 + cursor)
+            self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+        self.patch_block(screen="› other", vt=dim + end)
+        self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+        self.patch_block(screen="history\n" + plain, vt="changed\r\n" + dim + "\r\n" * 48 + "\x1b[2;3H")
+        self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+        self.patch_block(screen=plain + "\n" + plain, vt=dim + "\r\n" + plain + "\r\n" * 48 + "\x1b[1;3H")
+        self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+        self.assertNotIn("paste", self.block())
+        self.assertNotIn("keys", self.block())
+
+    def test_placeholder_scrollback_and_race(self):
+        text = "Improve documentation in @filename"
+        screen = "x\n" * 55 + "› " + text + "\n"
+        vt = "x\r\n" * 55 + "› \x1b[0m\x1b[2m" + text + "\x1b[0m\x1b[50;3H"
+        self.split("provision")
+        self.split("launch", ready_prompt_prefix="› ")
+        self.patch_block(screen=screen, vt=vt, vt_sequence=[vt, vt, vt.replace("[2m", "[0m")])
+        self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+        self.assertEqual(self.block()["vt_sequence"], [])
+        self.assertNotIn("paste", self.block())
+        self.patch_block(post_paste_screen="› hello plus draft")
+        self.refusal("unconfirmed", "nudge", "box", data=b"hello")
+        self.assertEqual(self.block()["paste"], ["hello"])
+        self.assertNotIn("keys", self.block())
+
+    def test_unknown_panel_never_uses_placeholder(self):
+        self.start()
+        text = "Improve documentation in @filename"
+        for screen in ("┃\n┃  " + text + "\n┃\n┃  Build  Model\n╹▀▀▀▀", "› " + text,
+                       "┃\n┃\n┃\n┃  unknown draft\n╹▀▀▀▀"):
+            self.patch_block(screen=screen, vt="› \x1b[0m\x1b[2m" + text + "\x1b[0m" + "\r\n" * 49 + "\x1b[1;3H")
+            self.refusal("pending_interaction", "nudge", "box", data=b"hello")
+        self.assertNotIn("paste", self.block())
+
+    def test_prompt_echo_and_partial_key_failure(self):
+        self.start()
+        self.patch_block(screen="❯ ", post_paste_screen="❯ hello\n? for shortcuts")
+        self.op("nudge", "box", data=b"hello")
+        self.patch_block(reject_key="escape")
+        self.refusal("rejected", "send-keys", "box", "Esc")
+        self.assertEqual(self.op("send-keys", "box", "Down", "Esc", code=1), b"")
+        self.assertEqual([k["key"] for k in self.block()["keys"]], ["enter", "arrow_down"])
+
+    def test_missing_backend_is_not_gone(self):
+        self.start()
+        self.env["GC_REX_BIN"] = str(self.root / "missing")
+        self.refusal("unavailable", "nudge", "box", data=b"secret")
+        self.assertNotIn("paste", self.block())
+
+    def test_cancel_after_write(self):
+        for event in ("paste", "key"):
+            with self.subTest(event=event):
+                self.start(ready_prompt_prefix="prompt> ")
+                self.patch_block(hold_event=event)
+                p = subprocess.Popen([str(OP), "nudge", "box"], env=self.env, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    p.stdin.write(b"secret")
+                    p.stdin.close()
+                    p.stdin = None
+                    until = time.monotonic() + 4
+                    while not (self.root / event).exists() and time.monotonic() < until:
+                        time.sleep(0.01)
+                    self.assertTrue((self.root / event).exists())
+                    p.terminate()
+                    self.assertEqual(p.communicate(timeout=2), (b'{"outcome":"unconfirmed"}\n', b''))
+                    self.assertEqual(p.returncode, 80)
+                finally:
+                    self.reap(p)
+                self.patch_block(hold_event=None)
+                self.refusal("unconfirmed", "nudge", "box", data=b"secret")
+                self.assertNotIn(b"secret", self.state_row().read_bytes())
+                self.assertEqual(self.block()["paste"], ["secret"])
+                self.assertEqual(len(self.block().get("keys", [])), int(event == "key"))
+                self.op("stop", "box")
+
+    def test_unknown_key_outcomes(self):
+        self.start()
+        self.patch_block(lose_submit_reply=True, lose_clear_reply=True, lose_interrupt_reply=True)
+        for args in (("send-keys", "box", "Enter"), ("interrupt", "box"), ("clear-scrollback", "box")):
+            self.assertEqual(self.op(*args, code=1), b"")
+        self.assertEqual(len(self.block()["keys"]), 2)
+        self.assertEqual(self.block()["screen"], "\n")
 
     def backend(self):
         return json.loads((self.root / "backend.json").read_text())
@@ -92,10 +544,11 @@ class RuntimeTest(unittest.TestCase):
     def test_handshake_needs_no_home_city_or_python(self):
         p = subprocess.run([str(OP), "protocol"], env={"PATH": "/nonexistent"}, capture_output=True, check=True)
         self.assertEqual(json.loads(p.stdout), {"version": 0, "locality": "local", "capabilities": [
-            "carrier.ops", "idle-boundary", "report-activity", "report-attachment", "program-status", "fs.host"]})
+            "carrier.ops", "proc.provision", "proc.launch", "input-outcome", "idle-boundary", "report-activity",
+            "report-attachment", "program-status", "fs.host"]})
 
     def test_unsupported_never_reads_stdin(self):
-        for op in ("exec", "provision", "server-stop", "watch-startup", "attach", "unknown"):
+        for op in ("exec", "server-stop", "watch-startup", "attach", "unknown"):
             with self.subTest(op=op):
                 with subprocess.Popen([str(OP), op, "box"], stdin=subprocess.PIPE, env=self.env) as p:
                     self.assertEqual(p.wait(timeout=2), 2)
@@ -105,17 +558,19 @@ class RuntimeTest(unittest.TestCase):
             with self.subTest(op=op):
                 self.op(op, "a", "b", "c", "d", code=1) if op != "send-keys" else self.op(op, "a", code=1)
         self.op("peek", "box", "x", code=1)
-        self.op("send-keys", "box", "Enter", "unrecognised", code=1)
+        self.refusal("rejected", "send-keys", "box", "Enter", "unrecognised")
         self.op("start", "box", data=b'{"env":{"KEY":1}}', code=1)
 
     def test_absent_ops(self):
         for op in ("is-running", "is-attached", "process-alive"):
             self.assertEqual(self.op(op, "box"), b"false\n")
-        for op in ("nudge", "stop", "clear-scrollback", "interrupt", "get-last-activity"):
+        for op in ("nudge", "clear-scrollback", "interrupt"):
+            self.refusal("gone", op, "box")
+        for op in ("stop", "get-last-activity"):
             self.assertEqual(self.op(op, "box"), b"")
         for op in ("get-meta", "remove-meta"):
             self.assertEqual(self.op(op, "box", "key"), b"")
-        self.op("send-keys", "box", "C-c")
+        self.refusal("gone", "send-keys", "box", "C-c")
         self.op("copy-to", "box", "/does-not-exist", "")
         self.op("set-meta", "box", "key", code=1)
         self.op("program-status", "box", code=66)
@@ -152,7 +607,7 @@ class RuntimeTest(unittest.TestCase):
         self.start(code=73, fresh_only=True)
         self.assertIn(original, self.backend()["blocks"])
         self.assertEqual(self.op("list-running", ""), b"")
-        self.op("nudge", "box", data=b"must not type", code=1)
+        self.refusal("gone", "nudge", "box", data=b"must not type")
         self.assertNotIn("paste", self.block())
         self.start()
         self.assertNotIn(original, self.backend()["blocks"])
@@ -469,23 +924,24 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual([key["key"] for key in box["keys"]], ["enter"] * 3)
         self.assertGreaterEqual(box["key_at"] - box["pasted_at"], 0.5)
         self.patch_block(reject=True)
-        self.op("nudge", "box", data=b"definitely rejected", code=1)
+        self.refusal("rejected", "nudge", "box", data=b"definitely rejected")
         self.patch_block(reject=False)
         self.op("nudge", "box", data=b"success after rejection")
         self.patch_block(lose_paste_reply=True)
-        self.op("nudge", "box", data=b"may be partial", code=1)
+        self.refusal("unconfirmed", "nudge", "box", data=b"may be partial")
         self.patch_block(lose_paste_reply=False)
-        self.op("nudge", "box", data=b"may be partial", code=1)
-        self.assertEqual(self.block()["paste"], box["paste"] + ["success after rejection"])
+        self.refusal("unconfirmed", "nudge", "box", data=b"may be partial")
+        self.assertEqual(self.block()["paste"], box["paste"] + ["success after rejection", "may be partial"])
         self.op("interrupt", "box")
+        self.refusal("unconfirmed", "nudge", "box", data=b"may be partial")
         self.op("nudge", "box", data=b"after interrupt")
         self.assertEqual(self.block()["paste"][-1], "after interrupt")
 
     def test_refused_paste_does_not_latch_before_sending(self):
-        self.start()
+        self.start(ready_prompt_prefix="prompt> ")
         self.patch_block(bracketed=False, canonical=True)
-        self.op("nudge", "box", data=b"a\nb", code=1)
-        self.op("nudge", "box", data=b"a" * 4096, code=1)
+        self.refusal("not_sent", "nudge", "box", data=b"a\nb")
+        self.refusal("not_sent", "nudge", "box", data=b"a" * 4096)
         self.op("nudge", "box", data=b"safe")
         self.assertEqual(self.block()["paste"], ["safe"])
 
@@ -652,7 +1108,7 @@ class RuntimeTest(unittest.TestCase):
         listener.bind(str(sock))
         self.env["GC_REX_SOCKET"] = str(sock)
         self.op("stop", "box", code=1)
-        self.op("nudge", "box", data=b"untouched", code=1)
+        self.refusal("unavailable", "nudge", "box", data=b"untouched")
         self.assertNotIn("paste", self.block())
 
     def test_restored_block_is_not_owned_by_this_launch(self):
@@ -667,7 +1123,7 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(self.op("is-running", name), b"false\n")
             self.assertEqual(self.op("get-meta", name, "GC_STARTUP_PROMPT"), b"")
             self.op("program-status", name, code=66)
-            self.op("nudge", name, data=b"untouched")
+            self.refusal("gone", "nudge", name, data=b"untouched")
             self.op("stop", name)
             self.assertEqual(set(self.backend()["blocks"]), block_ids)
             self.assertTrue(all("paste" not in b for b in self.backend()["blocks"].values()))
@@ -753,7 +1209,7 @@ class RuntimeTest(unittest.TestCase):
                 self.patch_backend(new_block={"screen": screen})
                 self.start(nudge="never choose", ready_prompt_prefix="❯ ")
                 self.assertIn(b"dialog or menu", self.op("get-meta", "box", STARTUP_NOTE))
-                self.op("nudge", "box", data=b"never choose", code=1)
+                self.refusal("pending_interaction", "nudge", "box", data=b"never choose")
                 self.assertNotIn("paste", self.block())
                 self.assertNotIn("keys", self.block())
                 self.op("send-keys", "box", "Down")
@@ -762,14 +1218,14 @@ class RuntimeTest(unittest.TestCase):
 
     def test_status_idle_or_fixed_delay_readiness(self):
         for state, delay in (("idle", 0), ("working", 300)):
-            self.patch_backend(new_block={"bracketed": False, "canonical": True,
+            self.patch_backend(new_block={"screen": "❯ ", "bracketed": False, "canonical": True,
                                           "program_status": [{"state": state, "owner": {"pid": 101, "name": "test-agent"}}]})
             self.start(nudge="first", ready_delay_ms=delay)
             self.assertEqual(self.block()["paste"], ["first"])
             self.op("stop", "box")
 
     def test_no_hints_waits_for_raw_bracketed_paste(self):
-        self.patch_backend(new_block={"boot_seconds": 0.45, "program_status": [
+        self.patch_backend(new_block={"screen": "❯ ", "boot_seconds": 0.45, "program_status": [
             {"state": "working", "owner": {"pid": 101, "name": "test-agent"}}]})
         self.env["GC_EXEC_DEADLINE_MS"] = "5500"
         self.start(nudge="first\nsecond")
@@ -785,17 +1241,17 @@ class RuntimeTest(unittest.TestCase):
         self.start()
         self.patch_block(program_status=[{"state": "blocked", "owner": {"pid": 999, "name": "test-agent"}}])
         self.assertEqual(json.loads(self.op("program-status", "box"))["state"], "")
-        self.op("nudge", "box", data=b"untouched", code=1)
+        self.refusal("pending_interaction", "nudge", "box", data=b"untouched")
         self.assertNotIn("paste", self.block())
-        self.patch_block(program_status=[], post_paste_screen="Do you want to proceed?\n❯ 1. Yes\n  2. No\n")
-        self.op("nudge", "box", data=b"may be staged", code=1)
+        self.patch_block(screen="❯ ", program_status=[], post_paste_screen="Do you want to proceed?\n❯ 1. Yes\n  2. No\n")
+        self.refusal("unconfirmed", "nudge", "box", data=b"may be staged")
         self.assertEqual(self.block()["paste"], ["may be staged"])
         self.assertNotIn("keys", self.block())
 
     def test_menu_between_paste_chunks_prevents_second_chunk(self):
         self.start()
-        self.patch_block(post_paste_screen="Make a choice\n › 1. Yes\n  2. No\n")
-        self.op("nudge", "box", data=b"x" * 24576 + b"second chunk", code=1)
+        self.patch_block(screen="❯ ", post_paste_screen="Make a choice\n › 1. Yes\n  2. No\n")
+        self.refusal("unconfirmed", "nudge", "box", data=b"x" * 24576 + b"second chunk")
         self.assertEqual(self.block()["paste"], ["x" * 24576])
         self.assertNotIn("keys", self.block())
 
@@ -808,12 +1264,15 @@ class RuntimeTest(unittest.TestCase):
         self.assertNotIn("keys", self.block())
         self.assertTrue(self.op("get-meta", "box", STARTUP_NOTE))
         self.op("send-keys", "box", "Down", "Enter")
-        self.op("nudge", "box", data=b"first turn", code=1)
+        self.refusal("unconfirmed", "nudge", "box", data=b"first turn")
         self.patch_block(screen="❯ \nwrapped draft\n? for shortcuts\n")
-        self.op("nudge", "box", data=b"first turn", code=1)
+        self.refusal("unconfirmed", "nudge", "box", data=b"first turn")
+        self.refusal("pending_interaction", "nudge", "box", data=b"later turn")
         self.assertEqual(self.block()["paste"], ["first turn"])
         self.patch_block(screen=empty)
+        self.refusal("unconfirmed", "nudge", "box", data=b"first turn")
         self.op("nudge", "box", data=b"later turn")
+        self.refusal("unconfirmed", "nudge", "box", data=b"first turn")
         self.assertEqual(self.block()["paste"], ["first turn", "later turn"])
         self.assertEqual([key["key"] for key in self.block()["keys"]], ["arrow_down", "enter", "enter"])
         self.assertEqual(self.op("get-meta", "box", STARTUP_NOTE), b"")
@@ -821,9 +1280,9 @@ class RuntimeTest(unittest.TestCase):
     def test_lost_submit_reply_stays_pending_even_on_empty_composer(self):
         self.start(ready_prompt_prefix="❯ ")
         self.patch_block(screen="❯ \n", lose_submit_reply=True)
-        self.op("nudge", "box", data=b"first turn", code=1)
+        self.refusal("unconfirmed", "nudge", "box", data=b"first turn")
         self.patch_block(lose_submit_reply=False)
-        self.op("nudge", "box", data=b"first turn", code=1)
+        self.refusal("unconfirmed", "nudge", "box", data=b"first turn")
         self.assertEqual(self.block()["paste"], ["first turn"])
         self.assertEqual([key["key"] for key in self.block()["keys"]], ["enter"])
 
@@ -958,7 +1417,7 @@ class RuntimeTest(unittest.TestCase):
                                                  "     Shared database\n  2. SQLite\n     Local database\n"})
         self.start(nudge="never answer", ready_prompt_prefix="❯ ")
         self.assertTrue(self.op("get-meta", "box", STARTUP_NOTE))
-        self.op("nudge", "box", data=b"never answer", code=1)
+        self.refusal("pending_interaction", "nudge", "box", data=b"never answer")
         self.assertNotIn("paste", self.block())
         self.assertNotIn("keys", self.block())
         self.patch_block(screen="1. Postgres\n2. SQLite\n❯ \n? for shortcuts\n")

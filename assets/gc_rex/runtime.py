@@ -15,12 +15,13 @@ import uuid
 
 from . import staging, terminal
 from .launch import PIPE_WAIT
-from .rex import Rejected, Rex, encode, object_id
+from .rex import Rejected, Rex, Unavailable, encode, object_id
 from .support import (Absent, Budget, Busy, Cancelled, Deadline, Failure, Missing, Store, Unconfirmed,
-                      atomic_json, read_json)
+                      atomic_json, digest, read_json)
 
 
-IDENTITY = ("GC_SESSION_ID", "GC_RUNTIME_EPOCH", "GC_INSTANCE_TOKEN", "GT_PROCESS_NAMES")
+IDENTITY = ("GC_SESSION_ID", "GC_RUNTIME_EPOCH", "GC_CONTINUATION_EPOCH", "GC_INSTANCE_TOKEN", "GT_PROCESS_NAMES")
+START_OPS = {"start", "provision", "launch"}
 DRIVING = {"nudge", "send-keys", "interrupt", "clear-scrollback"}
 OBSERVERS = {"get-meta", "is-running", "process-alive", "peek", "get-last-activity", "is-attached", "program-status"}
 STARTUP_NOTE = "GC_STARTUP_DELIVERY_UNCONFIRMED"
@@ -28,6 +29,10 @@ PASTE_SETTLE = 0.5
 READY_SETTLE = 0.4
 # A late launch can spend a CLI timeout in flight, then wait for the pipe.
 ORPHAN_GRACE = PIPE_WAIT + 3
+# No controller lease crosses the two RPP calls. Leave a full launch budget
+# plus hand-off grace for a delayed caller before reusing its reservation.
+RESERVATION_GRACE = 120 + ORPHAN_GRACE
+MAX_UNRESOLVED = 16
 ACTIVITY_SAMPLE = 2.0
 # gc reads a dead session's screen on the patrol that finds it dead, to tell a
 # rate limit or a provider error from a crash. A status listing can start this
@@ -36,15 +41,17 @@ EXITED_GRACE = 300
 # gc discards the names of a listing that fails, so cleanup stops this early.
 CLEANUP_RESERVE = 1.0
 ARITY = {
-    **dict.fromkeys(("start", "stop", "is-running", "nudge", "interrupt", "clear-scrollback",
+    **dict.fromkeys((*START_OPS, "stop", "is-running", "nudge", "interrupt", "clear-scrollback",
                      "get-last-activity", "is-attached", "program-status", "process-alive", "list-running"), 1),
     **dict.fromkeys(("peek", "set-meta", "get-meta", "remove-meta"), 2),
     "copy-to": 3,
 }
 
 
-class PendingChoice(Failure):
-    """A dialog vetoed input before submission was attempted."""
+class Refusal(Failure):
+    def __init__(self, word, reason):
+        super().__init__(reason, 80)
+        self.word = word
 
 
 def config(data):
@@ -117,7 +124,7 @@ class Runtime:
     def read_row(self, path):
         row = read_json(path)
         if row and row["socket"] != str(self.rex.socket):
-            raise Failure("state belongs to a different Rex socket; restore its configuration")
+            raise Unavailable("state belongs to a different Rex socket; restore its configuration")
         return row
 
     def city_id(self, instance):
@@ -162,6 +169,9 @@ class Runtime:
 
     def stop(self, path, row):
         if not row:
+            return
+        if row.get("reserved"):
+            path.unlink(missing_ok=True)
             return
         self.handoff(row).unlink(missing_ok=True)
         if not row.get("block_id"):
@@ -268,9 +278,8 @@ class Runtime:
             if ready["pid"] != info["pid"]:
                 raise Failure("Rex launcher PID changed during hand-off")
             row["pid"] = info["pid"]
-            row["meta"] = {key: cfg["env"][key] for key in IDENTITY if key in cfg["env"]}
-            if cfg.get("ready_prompt_prefix"):
-                row["meta"]["GC_READY_PROMPT_PREFIX"] = cfg["ready_prompt_prefix"]
+            if row.get("delay_ms"):
+                row["launched_at"] = time.time()
             atomic_json(path, row)
             handoff.with_suffix(".receipt").unlink(missing_ok=True)
         finally:
@@ -317,16 +326,28 @@ class Runtime:
                 cache.unlink(missing_ok=True)
 
     def input_look(self, row):
-        process = self.process(row)
-        if process is None:
+        reading = self.observation(row, "program_status")
+        if reading is None or not terminal.alive(reading["process"]):
             raise Absent()
-        if not terminal.alive(process):
-            raise Failure("Rex program exited; input was not sent")
         block = target(row)
         screen = self.rex.capture(block)
-        reports = self.rex.method(block, "program_status")
-        observation = terminal.status_answer(dict(row), {"program_status": reports, "process": process})
-        view = terminal.composer(screen, row["meta"].get("GC_READY_PROMPT_PREFIX", ""))
+        prefix = row["meta"].get("GC_READY_PROMPT_PREFIX", "")
+        view = terminal.composer(screen, prefix, prefixless=row.get("prefixless", False),
+                                 opencode="opencode" in row.get("process_names", ()))
+        if not row.get("prefixless") and terminal.placeholder_candidate(view, prefix):
+            # Recheck ownership and status, then get style and cursor together.
+            # Never borrow attributes from a different rendering of the draft.
+            reading = self.observation(row, "program_status", "size")
+            if reading is None or not terminal.alive(reading["process"]):
+                raise Absent()
+            try:
+                snapshot = self.rex.method(block, "format", format="vt", extra_cursor=True)
+            except (Rejected, Unconfirmed, ValueError):
+                snapshot = None  # Unsupported, oversized or incomplete: keep the draft.
+            if terminal.styled_placeholder(screen, view, prefix, snapshot, reading["size"].get("rows")):
+                view = terminal.Screen("prompt", True)
+        reports = reading["program_status"]
+        observation = terminal.status_answer(dict(row), reading)
         # Only trusted reports can make startup ready; any reported root
         # that says blocked can veto input, even when attribution is unclear.
         blocked = any(not report.get("id") and report.get("state") == "blocked"
@@ -355,7 +376,7 @@ class Runtime:
                     state, view = self.input_look(row)
                     modes = (self.rex.snapshot(target(row), "modes", "input_mode")
                              if not prefix and not delay and state not in ("idle", "blocked") and
-                             view.kind == "plain" else None)
+                             view.kind in ("plain", "panel", "blank") else None)
             except (Deadline, Unconfirmed):
                 process = self.process(row)
                 if not process or not terminal.alive(process):
@@ -375,7 +396,7 @@ class Runtime:
                 ready = ready_since is not None and now - ready_since >= READY_SETTLE
             if ready and time.monotonic() < deadline:
                 try:
-                    self.deliver(path, row, terminal.input_text(text))
+                    self.deliver(path, row, terminal.input_text(text), startup=True)
                 except (Cancelled, Absent):
                     raise
                 except Failure as exc:
@@ -393,21 +414,101 @@ class Runtime:
         atomic_json(path, row)
         print(f"Rex runtime: first turn not confirmed: {reason}", file=sys.stderr)
 
-    def start(self, name, path, old, cfg):
-        if old:
-            process = self.process(old)
-            if process is not None and (cfg.get("fresh_only") or terminal.alive(process)):
+    def recover_abandoned(self, path, old, cfg):
+        # We hold the exact-name lock. A pre-create writer cannot still be
+        # running, but its RPC or launcher can. Keep late receipts reapable.
+        if cfg.get("fresh_only"):
+            raise Failure("session already exists", 73)
+        if old.get("reserved"):
+            if time.time() - path.stat().st_mtime < RESERVATION_GRACE:
                 raise Failure("session already exists", 73)
             self.stop(path, old)
-        work = Path(cfg.get("work_dir") or self.store.city)
+            return
+        info = self.receipt(old)
+        if info:
+            owned = dict(old, **info)
+            fate = self.fate(owned)
+            if fate is None:
+                raise Failure("cannot verify abandoned launch")
+            if fate == "running" and info.get("ready"):
+                # The launcher consumed the configuration before the writer
+                # died. Restore visibility, never replace a running agent.
+                owned.setdefault("meta", {})
+                if owned.get("delay_ms"):
+                    owned.setdefault("launched_at", time.time())
+                atomic_json(path, owned)
+                raise Failure("session already exists", 73)
+            self.stop(path, owned)
+        elif old.get("block_id"):
+            # A controller can die between the create reply and receipt.
+            # Never close a live block whose PID we cannot verify.
+            if self.rex.instance() != old["instance"]:
+                raise Failure("cannot verify abandoned launch")
+            try:
+                if terminal.alive(self.rex.process(target(old))):
+                    raise Failure("launch receipt not yet available")
+            except Absent:
+                pass
+            self.stop(path, old)
+        else:
+            self.stop(path, old)
+
+    def start(self, op, name, path, old, cfg):
+        split = op == "launch"
+        if split and not old:
+            raise Failure("launch requires a provisioned box")
+        work = Path(cfg.get("work_dir") or (old["work_dir"] if split else self.store.city))
         if not work.is_absolute():
             raise Failure("work_dir must be absolute")
-        staging.prepare(cfg, work, self.store.city, self.budget)
+        if old and not old.get("pid") and not split:
+            self.recover_abandoned(path, old, cfg)
+            old = None
+        if split and old.get("reserved"):
+            owner = old["meta"].get("GC_INSTANCE_TOKEN")
+            token = cfg["env"].get("GC_INSTANCE_TOKEN")
+            if owner and token and token != owner:
+                raise Failure("reservation belongs to another launch", 73)
+        meta = dict(old["meta"]) if split else {}
+        if old and not (split and old.get("reserved")):
+            if not old.get("pid") or (cfg.get("fresh_only") and not split):
+                raise Failure("session already exists", 73)
+            process = self.process(old)
+            if split and process is None:
+                raise Failure("cannot replace an unverified Rex block")
+            if process and terminal.alive(process) and (not split or cfg.get("fresh_only")):
+                raise Failure("session already exists", 73)
+        if split and not work.is_dir():
+            raise Failure("session work_dir does not exist")
+        if old and not old.get("reserved"):
+            if split:
+                if not self.close_block(old):
+                    raise Failure("Rex launch changed during replacement")
+                self.delete_row(path, old)
+            else:
+                self.stop(path, old)
+        if not split:
+            staging.prepare(cfg, work, self.store.city, self.budget)
+        meta.pop(STARTUP_NOTE, None)
+        meta.pop("GC_READY_PROMPT_PREFIX", None)
+        meta.update({key: cfg["env"][key] for key in IDENTITY if cfg["env"].get(key)})
+        if cfg.get("ready_prompt_prefix"):
+            meta["GC_READY_PROMPT_PREFIX"] = cfg["ready_prompt_prefix"]
+        row = {"name": name, "socket": str(self.rex.socket), "work_dir": str(work),
+               "launch": uuid.uuid4().hex, "meta": meta}
+        if op == "provision":
+            staging.setup(cfg, work, name, self.budget)
+            self.budget.remaining()
+            atomic_json(path, dict(row, reserved=True))
+            return
         self.reap_receipts()
         instance = self.rex.instance()
-        row = {"name": name, "session_id": self.city_id(instance), "work_dir": str(work),
-               "socket": str(self.rex.socket), "launch": uuid.uuid4().hex, "instance": instance,
-               "process_names": cfg.get("process_names", []), "activity": timestamp()}
+        row.update(session_id=self.city_id(instance), instance=instance,
+                   process_names=cfg.get("process_names", []), activity=timestamp(),
+                   prefixless=not cfg.get("ready_prompt_prefix"), delay_ms=cfg.get("ready_delay_ms", 0))
+        if split:
+            # GC publishes a default ready prompt even for delay-only and
+            # hintless launches. It must not change the readiness policy.
+            row["awaiting_first_turn"] = True
         try:
             self.budget.remaining(0.75)
             try:
@@ -420,8 +521,13 @@ class Runtime:
                 # a definite not-found create and only against the same server.
                 row.update(session_id=self.city_id(instance), launch=uuid.uuid4().hex)
                 self.launch(path, row, cfg, work)
-            self.first_turn(row, path, cfg)
-            staging.setup(cfg, work, name, self.budget)
+            if split:
+                process = self.process(row)
+                if not process or not terminal.alive(process):
+                    raise Failure("agent did not survive launch")
+            else:
+                self.first_turn(row, path, cfg)
+                staging.setup(cfg, work, name, self.budget)
             self.budget.remaining()
         except (Rejected, Absent):
             if not row.get("block_id"):
@@ -443,53 +549,144 @@ class Runtime:
             finally:
                 self.handoff(row).unlink(missing_ok=True)
 
-    def deliver(self, path, row, text):
+    def deliver(self, path, row, text, *, startup=False):
         block = target(row)
-        if not text:
-            return
-        view = self.guard_input(row)
         pending = row.get("input_pending")
-        if pending and not (pending == "unsubmitted" and view.empty):
-            raise Failure("earlier nudge may have been partially delivered; inspect terminal and interrupt before retrying")
-        terminal.check_paste(self.rex, block, text)
+        fingerprint = digest(text)
+        replay = fingerprint in row.get("unresolved_inputs", [])
+        if pending or not text or replay:
+            process = self.process(row)
+            if not process or not terminal.alive(process):
+                raise Absent()
+            if not text:
+                return
+            # Legacy markers have no digest, so any retry could be identical.
+            if replay or not isinstance(pending, dict) or pending["digest"] == fingerprint:
+                raise Refusal("unconfirmed", "earlier nudge is unresolved")
+            if not pending.get("unsubmitted") or len(row.get("unresolved_inputs", [])) >= MAX_UNRESOLVED:
+                raise Refusal("pending_interaction", "earlier nudge is unresolved")
+        if row.get("awaiting_first_turn"):
+            view = self.queued_readiness(row)
+        else:
+            view = self.guard_input(row, startup=startup)
+            if view.kind in ("blank", "panel"):
+                view = self.stable_composer(row, view, startup=startup)
+        if len(text.encode()) >= 1024 or "\n" in text or "\t" in text:
+            if not terminal.safe_paste(self.rex.snapshot(block, "modes", "input_mode"), text):
+                raise Refusal("not_sent", "terminal modes do not permit this paste")
+            self.guard_input(row, startup=startup, initial=view)
         self.budget.remaining(0.6)
-        row["input_pending"] = True
+        # A different turn can supersede a visibly cleared draft. Retain its
+        # digest: a delayed redelivery must not paste the old text again.
+        self.remember_pending(row)
+        row["input_pending"] = {"digest": fingerprint}
         atomic_json(path, row)
-        accepted = False
+        pasted = ""
         try:
             for chunk in terminal.chunks(text):
-                if accepted:
-                    self.guard_input(row)
+                if pasted:
+                    self.guard_input(row, pasted, startup=startup, initial=view)
                 self.rex.paste(block, chunk)
-                accepted = True
+                pasted += chunk
             if self.budget.remaining() <= PASTE_SETTLE:
                 raise Failure("nudge deadline prevented submit after paste")
             time.sleep(PASTE_SETTLE)
-            self.guard_input(row)
+            self.guard_input(row, pasted, startup=startup, initial=view)
             self.rex.keys(block, ["enter"])
-        except PendingChoice:
-            # The guard ran before Enter (or before a later paste chunk).
-            # A future empty composer proves this abandoned draft is gone.
-            row["input_pending"] = "unsubmitted"
-            atomic_json(path, row)
-            raise
-        except (Rejected, Deadline):
-            if not accepted:
+            self.budget.remaining()
+            # Once we retire the durable marker we must finish the successful
+            # reply, even if SIGTERM arrives during the atomic replacement.
+            if not startup:
+                self.budget.defer = True
+            row["meta"].pop(STARTUP_NOTE, None)
+            row.pop("awaiting_first_turn", None)
+            # A successful different turn resolves only the history covered
+            # by an explicit interrupt, never later interrupted pastes.
+            cleared = row.pop("interrupted_count", 0)
+            if cleared:
+                del row["unresolved_inputs"][:cleared]
+                if not row["unresolved_inputs"]:
+                    del row["unresolved_inputs"]
+            self.clear_pending(path, row)
+        except (Failure, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            if not pasted and isinstance(exc, (Rejected, Deadline, Absent)):
                 self.clear_pending(path, row)
-            raise
-        except Absent:
-            if not accepted:
-                self.clear_pending(path, row)
-            raise Failure("Rex block disappeared during nudge; delivery is unconfirmed") from None
-        self.clear_pending(path, row)
-        if row["meta"].pop(STARTUP_NOTE, None) is not None:
-            atomic_json(path, row)
+                raise
+            if isinstance(exc, Refusal):
+                # Only a guard veto proves we never attempted Enter. A different
+                # turn can proceed once an empty composer is visible again.
+                row["input_pending"]["unsubmitted"] = True
+                try:
+                    atomic_json(path, row)
+                except (OSError, Cancelled):
+                    pass  # The original, stricter record still prevents replay.
+            raise Refusal("unconfirmed", "nudge may have reached the terminal") from exc
 
-    def guard_input(self, row):
-        state, view = self.input_look(row)
+    def stable_composer(self, row, view, *, startup=False):
+        self.budget.remaining(READY_SETTLE + 0.6)
+        time.sleep(READY_SETTLE)
+        return self.guard_input(row, startup=startup, initial=view)
+
+    def queued_readiness(self, row):
+        # GC owns the retry clock. Sample only a short stability window here,
+        # never sleep through a configured delay or wait out a dialog.
+        prefix = not row["prefixless"]
+        delay = row["delay_ms"] / 1000
+        previous = None
+        for sample in range(2):
+            state, view = self.input_look(row)
+            self.check_interaction(state, view)
+            if state == "working":
+                raise Refusal("busy", "terminal is working")
+            if prefix:
+                ready = view.kind == "prompt"
+            elif delay:
+                ready = time.time() - row["launched_at"] >= delay
+            elif state == "idle":
+                ready = True
+            else:
+                modes = self.rex.snapshot(target(row), "modes", "input_mode")
+                ready = terminal.bracketed_paste(modes["modes"]) and not modes["input_mode"]["canonical"]
+            if not ready:
+                raise Refusal("busy", "agent is not ready for its first turn")
+            if not view.empty or (previous and previous.kind != view.kind):
+                raise Refusal("pending_interaction", "cannot verify an empty composer")
+            previous = view
+            if not sample:
+                self.budget.remaining(READY_SETTLE + 0.6)
+                time.sleep(READY_SETTLE)
+        return self.guard_input(row, initial=previous)
+
+    @staticmethod
+    def check_interaction(state, view):
         if state == "blocked" or view.kind in ("dialog", "menu"):
-            raise PendingChoice("nudge withheld: terminal is waiting for a dialog or menu choice")
+            raise Refusal("pending_interaction", "terminal is waiting for a dialog or menu choice")
+
+    def guard_input(self, row, pasted="", *, startup=False, initial=None):
+        state, view = self.input_look(row)
+        self.check_interaction(state, view)
+        if state == "working" and not startup:
+            raise Refusal("busy", "terminal is working")
+        if initial and view.kind != initial.kind and not (
+                initial.kind == "blank" and pasted and view.kind == "plain" and not view.empty):
+            raise Refusal("pending_interaction", "composer changed during delivery")
+        if not view.empty and not (pasted and terminal.matches_echo(view.content, pasted)):
+            raise Refusal("pending_interaction", "cannot verify the composer is clear of other input")
+        if view.kind in ("blank", "panel") and not startup and not row.get("awaiting_first_turn"):
+            if row.get("delay_ms"):
+                if time.time() - row["launched_at"] < row["delay_ms"] / 1000:
+                    raise Refusal("busy", "agent readiness delay has not elapsed")
+            elif state != "idle":
+                modes = self.rex.snapshot(target(row), "modes", "input_mode")
+                if not terminal.bracketed_paste(modes["modes"]) or modes["input_mode"]["canonical"]:
+                    raise Refusal("busy", "terminal is not ready")
         return view
+
+    @staticmethod
+    def remember_pending(row):
+        pending = row.get("input_pending")
+        if isinstance(pending, dict):
+            row.setdefault("unresolved_inputs", []).append(pending["digest"])
 
     def clear_pending(self, path, row):
         if row.pop("input_pending", None):
@@ -614,21 +811,21 @@ class Runtime:
                 row = self.read_row(path) if self.store.state_exists() else None
                 self.session_op(op, name, args, path, row)
             else:
-                with self.store.lock(path.stem, collision=op == "start"):
+                with self.store.lock(path.stem, collision=op in START_OPS):
                     row = self.read_row(path)
                     self.session_op(op, name, args, path, row)
         except Absent:
             if op in ("is-attached", "is-running", "process-alive"):
                 print("false")
-            elif op == "program-status":
+            elif op == "program-status" or op in DRIVING:
                 raise
-            elif op in ("start", "peek", "set-meta"):
+            elif op in START_OPS or op in ("peek", "set-meta"):
                 raise Failure("Rex terminal is gone") from None
-            # Legacy driving/metadata ops are best effort on a missing name.
+            # Legacy metadata ops are best effort on a missing name.
 
     def session_op(self, op, name, args, path, row):
-        if op == "start":
-            self.start(name, path, row, config(sys.stdin.buffer.read()))
+        if op in START_OPS:
+            self.start(op, name, path, row, config(sys.stdin.buffer.read()))
             return
         if op == "stop":
             self.stop(path, row)
@@ -636,7 +833,7 @@ class Runtime:
             return
         if op in ("is-running", "process-alive", "set-meta", "get-meta", "remove-meta"):
             process = self.process(row)
-            if process is None:
+            if process is None and not (row and row.get("reserved") and op.endswith("-meta")):
                 raise Absent()
             if op == "is-running":
                 print(str(terminal.alive(process)).lower())
@@ -657,7 +854,12 @@ class Runtime:
                         meta.pop(key, None)
                     atomic_json(path, row)
             return
-        if op == "copy-to" and not os.path.lexists(args[0]):
+        if op == "copy-to":
+            if os.path.lexists(args[0]) and row and (row.get("reserved") or self.process(row) is not None):
+                staging.copy_entry(Path(row["work_dir"]), *args)
+            return
+        if op == "program-status" and row and row.get("reserved"):
+            print('{"state":""}')
             return
         if not row or not row.get("pid"):
             raise Absent()
@@ -672,22 +874,51 @@ class Runtime:
             sys.stdout.buffer.write(terminal.tail(self.rex.capture(block), int(args[0])))
         elif op == "get-last-activity":
             print(self.activity(path, row))
-        elif op == "copy-to":
-            if self.process(row) is not None:
-                staging.copy_entry(Path(row["work_dir"]), *args)
         elif op == "nudge":
-            self.deliver(path, row, terminal.input_text(sys.stdin.buffer.read().decode("utf-8")))
+            try:
+                text = terminal.input_text(sys.stdin.buffer.read().decode("utf-8"))
+            except Cancelled:
+                raise
+            except (UnicodeError, Failure) as exc:
+                raise Refusal("rejected", "invalid nudge text") from exc
+            self.deliver(path, row, text)
         elif op in DRIVING:
             process = self.process(row)
             if not process or not terminal.alive(process):
                 raise Absent()
-            if op == "send-keys":
-                self.rex.keys(block, [terminal.translate(key) for key in args])
-            elif op == "interrupt":
-                self.rex.keys(block, ["ctrl+c"])
-                self.clear_pending(path, row)
-            elif op == "clear-scrollback":
-                self.rex.method(block, "clear")
+            sent = False
+            try:
+                if op == "clear-scrollback":
+                    self.rex.method(block, "clear")
+                else:
+                    for key in args if op == "send-keys" else ["ctrl+c"]:
+                        self.rex.keys(block, [key])
+                        sent = True
+                    if op == "interrupt":
+                        # Ctrl-C may clear the composer but cannot tell us
+                        # whether an earlier Enter took effect.
+                        pending = row.get("input_pending")
+                        history = row.get("unresolved_inputs", [])
+                        if pending or history:
+                            # Keep one recovery slot above the normal limit.
+                            # If that attempt is ambiguous too, require stop.
+                            if isinstance(pending, dict) and len(history) > MAX_UNRESOLVED:
+                                return
+                            self.remember_pending(row)
+                            row.pop("input_pending", None)
+                            row["interrupted_count"] = len(row.get("unresolved_inputs", []))
+                            atomic_json(path, row)
+            except (Rejected, Deadline, Absent) as exc:
+                if not sent:
+                    raise
+                raise Failure("partial key sequence") from exc
+            except (Cancelled, Unconfirmed) as exc:
+                raise Failure("input result unknown") from exc
+
+
+def outcome(word):
+    print(json.dumps({"outcome": word}, separators=(",", ":")))
+    return 80
 
 
 def main():
@@ -703,13 +934,27 @@ def main():
         if op == "peek":
             int(rest[0])
         if op == "send-keys":
-            for key in rest:
-                terminal.translate(key)
-        budget = Budget({"start": 120, "program-status": 2, "is-attached": 4}.get(op, 30))
+            try:
+                rest = [terminal.translate(key) for key in rest]
+            except Failure:
+                return outcome("rejected")
+        budget = Budget(120 if op in START_OPS else {"program-status": 2, "is-attached": 4}.get(op, 30))
         signal.signal(signal.SIGTERM, budget.cancel)
         Runtime(budget).dispatch(op, name, rest)
-        budget.remaining()
+        if op not in DRIVING:
+            budget.remaining()
     except Failure as exc:
+        if op in DRIVING:
+            if isinstance(exc, Refusal):
+                return outcome(exc.word)
+            if isinstance(exc, Absent):
+                return outcome("gone")
+            if isinstance(exc, (Unavailable, Unconfirmed)):
+                return outcome("unavailable")
+            if isinstance(exc, Rejected):
+                return outcome("rejected")
+            if isinstance(exc, Deadline):
+                return outcome("not_sent")
         if exc.code != 66:
             print(f"Rex runtime: {exc}", file=sys.stderr)
         return exc.code

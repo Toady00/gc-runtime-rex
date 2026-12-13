@@ -56,7 +56,10 @@ def key_payload(key):
 
 
 def normalized(line):
-    return line.replace("\u00a0", " ").strip().strip("│┃").strip()
+    line = line.replace("\u00a0", " ").strip()
+    if len(line) >= 2 and line[0] in "│┃" and line[-1] in "│┃":
+        return line[1:-1].strip()
+    return line
 
 
 def prompt_rest(line, prefix):
@@ -73,9 +76,76 @@ def prompt_rest(line, prefix):
 class Screen(NamedTuple):
     kind: str
     empty: bool = False
+    content: str = ""
 
 
 NUMBERED_ROW = re.compile(r"^([0-9]+)\.(?:\s|$)")
+
+# Only a configured prompt can identify the owner of a suggestion. Plain
+# capture finds candidates; it can never prove that a candidate is empty.
+PLACEHOLDERS = {
+    "›": {"Improve documentation in @filename", "Ask Codex to do anything"},
+    ">": {"Type your message or @path/to/file"},
+    "❯": {'Try "write a test for <filepath>"'},
+}
+SGR = re.compile(r"\x1b\[[0-9;:]*m")
+CURSOR = re.compile(r"\x1b\[([1-9]\d{0,4});([1-9]\d{0,4})H\Z")
+# preview.25 emits a reset and individual SGRs. Match a whole run rather
+# than looking for a '2' that may be part of an indexed or RGB color.
+DIM = re.compile(r"\x1b\[0m\x1b\[2m(?:\x1b\[(?:38|48);(?:5;\d{1,3}|2;\d{1,3};\d{1,3};\d{1,3})m)*")
+
+
+def placeholder_candidate(view, prefix):
+    return view.kind == "prompt" and view.content in PLACEHOLDERS.get(prefix.strip(), ())
+
+
+def styled_placeholder(screen, view, prefix, snapshot, rows):
+    """Require the same screen, cursor at input start and a fully styled hint."""
+    vt = snapshot.get("content") if isinstance(snapshot, dict) else None
+    if not isinstance(vt, str) or "id" in snapshot or snapshot.get("eof") is False:
+        return False
+    if type(rows) is not int or rows <= 0 or not placeholder_candidate(view, prefix):
+        return False
+    cursor = CURSOR.search(vt)
+    if not cursor:
+        return False
+    y, x = map(int, cursor.groups())
+    # VT includes scrollback and bottom padding. CUP is relative to the
+    # active screen. A trimmed capture loses the origin of its coordinates.
+    lines = vt[:cursor.start()].split("\r\n")
+    if len(lines) < rows or y > rows:
+        return False
+    plain = [SGR.sub("", line) for line in lines]
+    if "\n".join(plain).rstrip("\n").encode() != screen.rstrip(b"\n"):
+        return False
+    index = len(lines) - rows + y - 1
+    if any(normalized(line) and not passive_footer(normalized(line)) for line in plain[index + 1:]):
+        return False  # A cursor in an earlier copy cannot clear the current draft.
+    marker, hint = prefix.strip(), view.content
+    line = plain[index].replace("\u00a0", " ")
+    before, found, after = line.partition(marker + " ")
+    if not found or before.strip() not in ("", "│", "┃") or x != len(before) + len(found) + 1:
+        return False
+    if after.rstrip().removesuffix(before.strip()).strip() != hint:
+        return False
+    raw = lines[index]
+    if marker == ">" and before.strip() == "│" and after.startswith("  " + hint):
+        # Gemini's default dark/light secondary colors, only following its
+        # inverse blank first cell. Color alone does not identify a hint.
+        for gray in (175, 95):
+            run = f"\x1b[0m\x1b[7m \x1b[0m\x1b[38;2;{gray};{gray};{gray}m {hint}\x1b[0m"
+            if run in raw:
+                return True
+    if not after.startswith(hint):
+        return False
+    for style in DIM.finditer(raw):
+        suffix = raw[style.end():]
+        if suffix.startswith(hint + "\x1b[0m"):
+            return True
+        if (marker == "❯" and raw[:style.start()].endswith("\x1b[0m\x1b[7m" + hint[0])
+                and suffix.startswith(hint[1:] + "\x1b[0m")):
+            return True
+    return False
 
 
 def option_number(text):
@@ -83,8 +153,58 @@ def option_number(text):
     return int(match[1]) if match and len(match[1]) <= 4 else None
 
 
-def composer(screen, prefix=""):
+def open_composer(raw):
+    """Read a complete OpenCode input panel, never an arbitrary blank row."""
+    lines = [s.strip() for s in raw.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    if lines and re.search(r"\b(?:tab agents|ctrl\+p commands)\b", lines[-1], re.I):
+        lines.pop()
+    if not lines or not re.fullmatch(r"╹▀+", lines.pop()):
+        return None
+    panel = []
+    while lines and lines[-1].startswith("┃"):
+        panel.append(lines.pop()[1:].strip())
+    # Bottom up: agent/model, spacer, one or more input rows, top padding.
+    if len(panel) < 4 or not re.fullmatch(r"\S.*?  +\S.*", panel[0]) or panel[1] or panel[-1]:
+        return Screen("unknown")
+    content = "\n".join(reversed(panel[2:-1])).strip()
+    return Screen("panel", not content, content)
+
+
+def matches_echo(content, text):
+    """Allow terminal line wrapping, not arbitrary edits to the paste."""
+    expected = text.strip().replace("\u00a0", " ")
+    if not expected or not content:
+        return False
+    # Some TUIs replace a whole paste with a single label. Require the
+    # expected line count and no other visible input in the composer.
+    count = expected.count("\n") + 1
+    if count > 1 and re.fullmatch(rf"\[Pasted text #[1-9]\d* \+{count - 1} lines?\]", content):
+        return True
+    if (count >= 3 or len(expected) > 150) and content == f"[Pasted ~{count} lines]":
+        return True
+    # Captures trim padding and omit blank rows. Each visible line must
+    # consume the next exact span. A real newline cannot disappear mid-row.
+    at = 0
+    for line in content.splitlines():
+        part = line.strip()
+        while at < len(expected) and expected[at].isspace():
+            at += 1
+        if not expected.startswith(part, at):
+            return False
+        at += len(part)
+    return at == len(expected)
+
+
+def composer(screen, prefix="", *, prefixless=False, opencode=False):
     """Read the newest composer and distinguish live dialog evidence from history."""
+    if prefixless:
+        if not screen.strip():
+            return Screen("blank", True)
+        panel = open_composer(screen.decode("utf-8", "replace"))
+        if panel is not None:
+            return panel if opencode else Screen("unknown")
     lines = [line for raw in tail(screen, 120).decode("utf-8", "replace").split("\n")
              if (line := normalized(raw))]
     # A bare '>' is common in shell/transcript quotes. Only treat it as a
@@ -106,15 +226,19 @@ def composer(screen, prefix=""):
                     0 <= j < len(lines) and option_number(lines[j]) in (number - 1, number + 1)
                     for j in (i - 1, i + 1)):
                 return Screen("menu")
-            if marker == prefix or not rest:
+            if marker == prefix or (not prefix and marker in ("❯ ", "› ")):
                 below = lines[i + 1:]
                 if dialog(below[-16:]):
                     return Screen("dialog")
                 # A line under a bare prompt could be a wrapped draft.
                 # Only known passive footer rows and box rules prove empty.
-                empty = not rest and all(passive_footer(line) for line in below)
-                return Screen("prompt" if marker == prefix else "plain", empty)
-    return Screen("dialog" if dialog(lines[recent:]) else "plain")
+                while below and passive_footer(below[-1]):
+                    below.pop()
+                content = "\n".join([rest, *below])
+                return Screen("prompt" if marker == prefix else "plain", not content, content)
+    if dialog(lines[recent:]):
+        return Screen("dialog")
+    return Screen("plain", False, "\n".join(lines) if prefixless else "")
 
 
 def passive_footer(line):
@@ -192,15 +316,11 @@ def input_text(text):
     return text
 
 
-def check_paste(rex, target, text):
-    if len(text.encode("utf-8")) < 1024 and "\n" not in text and "\t" not in text:
-        return
-    snapshot = rex.snapshot(target, "modes", "input_mode")
+def safe_paste(snapshot, text):
     bracketed = bracketed_paste(snapshot["modes"])
     if ("\n" in text or "\t" in text) and not bracketed:
-        raise Failure("multiline or tabbed nudges need bracketed paste")
-    if snapshot["input_mode"]["canonical"]:
-        raise Failure("large or multiline nudge refused in canonical terminal mode")
+        return False
+    return not snapshot["input_mode"]["canonical"]
 
 
 def bracketed_paste(modes):

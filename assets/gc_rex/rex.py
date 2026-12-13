@@ -63,6 +63,10 @@ class Rejected(Failure):
     """Rex rejected the operation before applying it."""
 
 
+class Unavailable(Rejected):
+    """No request could be dispatched locally."""
+
+
 def object_id(value, kind):
     if not isinstance(value, str) or not re.fullmatch(
         kind + r":[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value,
@@ -92,13 +96,13 @@ class Rex:
 
     def cli(self, *args, data=None, creating=False):
         if not self.binary.is_file() or not os.access(self.binary, os.X_OK):
-            raise Rejected("Rex executable missing or not executable; set GC_REX_BIN")
+            raise Unavailable("Rex executable missing or not executable; set GC_REX_BIN")
         try:
             st = self.socket.stat()
         except FileNotFoundError:
-            raise Rejected("local Rex server socket is unavailable") from None
+            raise Unavailable("local Rex server socket is unavailable") from None
         if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.geteuid():
-            raise Rejected("Rex socket must be a Unix socket owned by the runtime user")
+            raise Unavailable("Rex socket must be a Unix socket owned by the runtime user")
         code, output, error = self.budget.run(
             [str(self.binary), "--autostart=false", "--timeout=2s", *args], data=data,
             creating=creating, env=self.env, limit=3, capture_error=True,
@@ -106,7 +110,7 @@ class Rex:
         if code == 3:
             raise Absent()
         if code == 4:
-            raise Rejected("local Rex server is unavailable (CLI exit 4)")
+            raise Unconfirmed("local Rex server is unavailable (CLI exit 4)")
         if code != 0:
             # Rex errors can echo request text. Do not copy them into gc logs.
             # Only explicit server rejection (or CLI usage failure) proves

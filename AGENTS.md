@@ -29,8 +29,13 @@ and say how it was verified.
   as "no capabilities" and skips every token-gated group without failing.
   `gc runtime check` fails it. Run both, and check that the conformance
   output lists the declared capabilities.
-- `exec` and `provision` must exit 2 without reading stdin. The pack declares
-  `carrier.ops`, never `proc.exec`, `proc.provision` or `input-fence`.
+- Declare `proc.provision` and `proc.launch` together with `carrier.ops`.
+  `exec` must exit 2 without reading stdin. The old gc at `1e27045d0`
+  uses welded `start`, but its `RPP-PROVISION-001` requires `exec` even
+  with `proc.launch`. Verified with `tests/acceptance.py` on both CLIs.
+- `fresh_only` on the wire differs from gc's `FreshOnly` provider start.
+  The latter and `RPP-PROVISION-003` require `observe.v1`. Exercise fresh
+  collisions directly and use the non-v2 provider start in queue tests.
 - Under `carrier.ops`, gc's `finishStart` dismisses dialogs only after
   `start` returns. On dialog or readiness timeout, leave the block running
   and record `GC_STARTUP_DELIVERY_UNCONFIRMED`. At `1e27045d0` gc neither
@@ -43,7 +48,9 @@ and say how it was verified.
   does not get the named-pack rule.
 - gc stores the ready prompt with `set-meta <name> GC_READY_PROMPT_PREFIX` and
   reads it back with `get-meta`. It must round-trip byte for byte, and `stop`
-  must drop it.
+  must drop it. `publishReadyPrompt` supplies a default even without a launch
+  prefix. Keep the original readiness policy separately: the default otherwise
+  bypasses delay and tty checks (`test_split_queued_readiness`).
 - gc sends `stop` for a session it retires. When the program exits by
   itself or its tab is closed in Rex, the legacy reconciler at `1e27045d0`
   closes the session bead as `runtime-missing` with no `stop`. An unaliased
@@ -64,12 +71,9 @@ and say how it was verified.
 - Python 3.9 on macOS uses a per-process monotonic clock origin. Use wall
   time for persisted sample ages and monotonic time only within one process.
 - On macOS, `os.killpg` on a group whose leader has exited but is not yet
-  reaped raises `PermissionError`, not `ProcessLookupError`. `Budget.run`
-  suppresses only the latter, so a `rex` call that ends just as its time
-  limit arrives fails the op with `Operation not permitted`. Open at
-  `2bd3128`: one failure in 25 runs of
-  `test_plain_screen_timeout_withholds_turn_and_keeps_session` under load,
-  and a three-line script reproduces the error.
+  reaped can raise `PermissionError`, not `ProcessLookupError`. Signal the
+  group before reaping, then verify it disappeared before ignoring EPERM.
+  `tests.test_budget` reproduces the race and a descendant holding stdout.
 - The macOS system Python can create a relative `nonexistent/Library/Caches`
   tree when `HOME=/nonexistent`. Use `-B` in Python fixture shebangs too;
   the isolated runtime and launcher already use it.
@@ -104,12 +108,37 @@ Use API revision 18 (`0.1.0-preview.21` on macOS) as the tested baseline.
   raw tty. `rex send` to that kind of receiver sent LF as LF with no paste
   markers. It accepted 60,000 bytes and refused 65,536 without typing them.
   Do not infer application acceptance from an RPC acknowledgement.
+- `input-outcome` makes gc skip its presence probe for all four driving
+  ops. Answer `gone` for a dead box, `unavailable` for a failed connection.
+  After a possible write only `nudge` can answer `unconfirmed`; the other
+  three exit 1. Verified against gc's typed-input contract and fake CLI.
 - Use the newest prompt, tolerating NBSP and box borders. A numbered
   configured prompt can be a question even when descriptions separate the
   choices; refuse it. Require a neighbouring option for a generic cursor.
-  Recover a paste stopped before Enter only on an empty composer. Match
-  known mode footers as whole rows, as in gc's `claude_background_stop_test.go`,
-  not by the `shift+tab to cycle` suffix. An uncertain Enter stays pending.
+  Require a known empty composer before paste. Report ambiguity as
+  `pending_interaction`, not `not_sent`: the latter charges retries. The
+  poller test holds six passes. Match known mode footers as whole rows,
+  as in gc's `claude_background_stop_test.go`,
+  not by the `shift+tab to cycle` suffix. An interrupt cannot prove an
+  earlier Enter failed. Retain digests until a different successful send
+  after interrupt. Test old digest-less markers separately.
+- Plain capture makes a typed draft and a hint look identical. On preview.25
+  a disposable receiver verified that `format` with `format="vt"` and
+  `extra_cursor=true` ends in a screen-relative cursor position. Keep the
+  bottom padding to locate it after scrollback. Require matching captures,
+  a known prompt and a complete styled run. Color parameter 2 is not dim.
+  Defer unknown hints and hints on older servers without VT or cursor data.
+  Gemini's verified VT fixture also matches a draft of two spaces followed
+  by `Type your message or @path/to/file` if the cursor returns to the start
+  and inverts the first space and a custom theme renders the rest in RGB
+  `(175, 175, 175)` or `(95, 95, 95)`. Identical cells and cursor coordinates
+  cannot disambiguate these cases. Require independent input-buffer evidence
+  before claiming the guard rules out this draft.
+  Only use OpenCode's bottom metadata row with its process hint: an unknown
+  panel's last row can be draft text (`test_unknown_panel_never_uses_placeholder`).
+- Capture is rendered text. Compare wrapped rows against successive spans
+  and check collapsed paste labels as whole composers. `test_rendered_paste`
+  and `test_changed_echo` cover the accepted and refused transformations.
 - `rex capture` always returns the whole scrollback. There is no tail option,
   and its cost grows with scrollback size.
 - The app auto-subscribes to newly created sessions. A new background tab
@@ -150,6 +179,10 @@ Use API revision 18 (`0.1.0-preview.21` on macOS) as the tested baseline.
   its pipe before releasing the name and use a late receipt to reap only
   that block. Expire receipt-less records after the launch pipe wait and
   CLI timeout. Never adopt or delete by label.
+- A PID-less record can be an active reservation between ops or the residue
+  of a killed create. Only the former needs a grace period under the name
+  lock. A ready receipt can belong to a running agent. Verified by killing
+  a blocked create and simulating a missing final PID write.
 
 ## Host work and startup
 

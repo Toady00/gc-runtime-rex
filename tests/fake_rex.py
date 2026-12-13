@@ -43,7 +43,15 @@ def launcher(path, session, block, delay, pipe_kind):
             except BlockingIOError:
                 time.sleep(0.01)
             if raw.endswith(b"\n"):
-                assert isinstance(json.loads(raw)["env"], dict)
+                cfg = json.loads(raw)
+                assert isinstance(cfg["env"], dict)
+                if pipe_kind == "probe":
+                    # Only the offline gc checker requests this fixture. Run its
+                    # host probes; the double models the long-lived sleep.
+                    root = Path(__file__).parent
+                    output = subprocess.check_output(["/bin/sh", "-c", cfg["command"]], cwd=cfg["work_dir"],
+                                                     env=dict(os.environ, PATH=f"{root}:/usr/bin:/bin"), timeout=3)
+                    (root / block).write_bytes(output)
                 save(path.with_suffix(".receipt"), dict(receipt, ready=True))
                 return 0
     finally:
@@ -61,9 +69,14 @@ def block_read(live, method):
             result["foreground"] = live["foreground"]
         return result
     if method == "program_status":
+        if "output" in live:
+            raw = Path(live["output"]).read_bytes()
+            if b"\x1b]7501;state=" in raw:
+                word = raw.split(b"\x1b]7501;state=")[1].split(b"\x1b")[0].decode()
+                return {"records": [{"state": word, "owner": {"pid": 101, "name": "test-agent"}}]}
         return {"records": live.get("program_status", [])}
     if method == "size":
-        return live.get("size", {"owner": None, "desired": []})
+        return live.get("size", {"owner": None, "desired": [], "rows": 50, "columns": 132})
     raise AssertionError(method)
 
 
@@ -173,6 +186,15 @@ def main():
                            state.get("pipe_kind", "private")],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         state["blocks"][block] = dict(state.get("new_block", {}))
+        if state.get("pipe_kind") == "probe":
+            state["blocks"][block]["output"] = str(root / block)
+        if state.get("hold_create"):
+            save(fixture, state)
+            while not handoff.with_suffix(".receipt").exists():
+                time.sleep(0.01)
+            (root / "created").touch()
+            time.sleep(1)
+            return 1
         if "boot_seconds" in state["blocks"][block]:
             state["blocks"][block]["ready_at"] = time.time() + state["blocks"][block]["boot_seconds"]
         if state.get("lose_reply"):
@@ -193,6 +215,14 @@ def main():
         fn = args["method"]
         if fn in ("process", "program_status", "size"):
             result = block_read(live, fn)
+        elif fn == "format":
+            assert args["args"] == {"format": "vt", "extra_cursor": True}
+            if "vt" not in live:
+                return 2
+            result = {"content": live["vt"]}
+            if live.get("vt_sequence"):
+                result["content"] = live["vt_sequence"].pop(0)
+                dirty = True
         elif fn == "modes":
             result = {"modes": [{"number": 2004, "set": live.get("bracketed", True) and
                                  time.time() >= live.get("ready_at", 0)}]}
@@ -200,12 +230,17 @@ def main():
             result = {"canonical": live.get("canonical", False) or time.time() < live.get("ready_at", 0)}
         elif fn == "clear":
             live["screen"] = "\n"
+            if live.get("lose_clear_reply"):
+                save(fixture, state)
+                return 1
             dirty = True
         else:
             raise AssertionError(fn)
     elif method == "session.list_clients":
         result = {"clients": state.get("clients", [])}
     elif method == "capture":
+        if "output" in live:
+            sys.stdout.buffer.write(Path(live["output"]).read_bytes())
         time.sleep(live.get("capture_delay", 0))
         if live.get("track_first_capture") and "first_capture" not in live:
             live["first_capture"] = time.time()
@@ -218,23 +253,32 @@ def main():
             if live.get("reject"):
                 print("test request rejected (status=400 code=bad_request)", file=sys.stderr)
                 return 1
-            if live.get("lose_paste_reply"):
-                print("unexpected EOF", file=sys.stderr)
-                return 1
             live.setdefault("paste", []).append(payload["text"])
             live["pasted_at"] = time.time()
+            if live.get("lose_paste_reply"):
+                save(fixture, state)
+                print("unexpected EOF", file=sys.stderr)
+                return 1
             if "post_paste_screen" in live:
                 live["screen"] = live["post_paste_screen"]
         else:
+            if payload["key"] == live.get("reject_key"):
+                print("test request rejected (status=400 code=bad_request)", file=sys.stderr)
+                return 1
             live.setdefault("keys", []).append(payload)
             live["key_at"] = time.time()
-            if payload["key"] == "enter" and live.get("lose_submit_reply"):
+            if (payload["key"] == "enter" and live.get("lose_submit_reply") or
+                    payload["key"] == "key_c" and live.get("lose_interrupt_reply")):
                 save(fixture, state)
                 print("unexpected EOF", file=sys.stderr)
                 return 1
             if payload["key"] == "enter" and "screen_after_explicit_enter" in live:
                 live["screen"] = live.pop("screen_after_explicit_enter")
                 live.pop("post_paste_screen", None)
+        if live.get("hold_event") == args["event"]["type"]:
+            save(fixture, state)
+            (root / live["hold_event"]).touch()
+            time.sleep(5)
         dirty = True
     else:
         raise AssertionError(method)

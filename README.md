@@ -16,7 +16,10 @@ with it. The pack never selects a session or focuses the app for you.
 - Python 3.9 or later on the controller's `PATH`. No Python packages to
   install. On the tested Mac, `/usr/bin/python3` works with a minimal PATH.
 - A Gas City build with `carrier.ops`, `idle-boundary`, `fs.host` and exec
-  pack `program-status` support. Tested with `1.4.2+local.1e27045d0`.
+  pack `program-status` support. For queued startup use a build that supports
+  `proc.provision` with `proc.launch` and `input-outcome`. The split path was
+  tested offline against a local 1.6.0 build. `1.4.2+local.1e27045d0` uses
+  the legacy `start` path.
   Exec pack program status is tracked at
   [gastownhall/gascity#9243](https://github.com/gastownhall/gascity/pull/9243).
 
@@ -48,7 +51,7 @@ also lets eligible states inform idle decisions. An unrecognized or
 unattributable status is not an idle verdict.
 
 When the city selects the imported runtime by name (`provider = "rex"`),
-the tested Gas City build puts the startup prompt in the start nudge even
+Gas City puts the startup prompt in the start nudge even
 if the program's prompt mode is `arg` or `flag`. RPP has no argv prompt
 field. If you use a direct `exec:` path or a build without that named-pack
 routing, set `prompt_mode = "none"` on every provider used with Rex that
@@ -56,23 +59,54 @@ needs a startup prompt. The pack's `nudge-fallback` declaration separately
 opts into moving prompts that exceed Gas City's argv size limits to the
 nudge.
 
-Set `ready_prompt_prefix` for programs with a recognizable composer, or
-`ready_delay_ms` for programs without one. A prefix takes priority over a
-delay and must remain visible across observations at least 400 ms apart.
-Without either hint, the pack waits for attributed OSC `idle` or for the tty
-to stay noncanonical with bracketed paste enabled across observations at
-least 400 ms apart. OSC `working` does not override that tty evidence;
-`blocked` always vetoes a nudge.
-For a plain screen with no readiness signal, startup waits at most 15 s
-unless you configured a delay. A delay has at most 60 s of probe time.
-Gas City's deadline can shorten either wait.
+## Startup and readiness
 
-If a dialog or menu is visible, or readiness cannot be confirmed, the tab
-stays open and the first turn is withheld. Gas City can run its normal
-post-start dialog dismissal after the op returns. The tested version drops
-successful-operation stderr and does not replay that text. If a new session
-appears idle with no first turn, inspect its composer and read the pack's
-stored reason using the controller's socket and state-root settings:
+On split-capable builds, `provision` prepares the workspace and reserves the
+name without starting a program. `launch` starts the agent and types nothing.
+Gas City publishes both epochs and the instance token, handles startup dialogs
+and host setup, then queues the first turn ahead of later messages. The queue
+holds a turn if it cannot read the identity and drops a replaced launch's turn
+as `stale-launch`. A successful launch alone does not establish delivery.
+
+Set `ready_prompt_prefix` for a recognizable composer. A configured prefix
+takes priority over `ready_delay_ms`. Without a prefix, a positive delay
+sets the earliest send time. With neither hint the pack requires attributed
+OSC `idle` or a noncanonical tty with bracketed paste enabled. Gas City's
+default prompt metadata does not replace the original readiness policy.
+The queued path checks readiness and an empty input area at least 400 ms
+apart. Attributed `working` defers queued input. `blocked` vetoes input.
+
+Without a prefix, the pack recognizes a blank screen or a complete OpenCode
+input panel with empty input rows and `opencode` in `process_names`, in
+addition to familiar prompt glyphs.
+A ready tty alone does not make occupied text safe. An unfamiliar display,
+a visible draft or a suggestion indistinguishable from typed input can hold
+the turn until someone clears it. Plain captures cannot reveal hidden input.
+
+For configured Codex `› `, Gemini `> ` and Claude `❯ ` prompts, the pack
+checks a short list of known placeholder strings against Rex's styled VT
+output. It requires an unchanged screen, the cursor at the start of input
+and dim styling across the hint. It also recognizes Claude's inverse first
+letter and Gemini's inverse blank with default secondary text colors. The
+same words in normal or mixed text stay protected as a draft. Unknown hints
+and older Rex servers that cannot supply the required styling and cursor
+position cause the pack to defer the turn without typing.
+
+**Gemini exception:** A draft with two leading spaces followed by the exact
+text `Type your message or @path/to/file` can look identical to the empty
+prompt. The first space is the cursor cell, the second is part of the hint.
+This happens if you
+move the cursor back to the start so it inverts the first space and a custom
+theme renders the rest in RGB `(175, 175, 175)` or `(95, 95, 95)`. Rex reports
+the rendered cells, not the input buffer. The pack can mistake that draft
+for a placeholder, append a nudge and submit both.
+
+On legacy builds or a failed handshake, `start` also attempts the first turn.
+With no readiness signal it waits up to 15 seconds, or up to 60 seconds for a
+configured delay, subject to Gas City's deadline. If the pack withholds the
+turn, the tab stays open. Legacy gc can dismiss dialogs after `start` but
+does not replay the text. Inspect the composer and read the stored reason
+using the controller's socket and state-root settings:
 
 ```sh
 GC_EXEC_CITY_PATH=/absolute/path/to/city \
@@ -116,7 +150,10 @@ config on disk. Put credentials in environment variables, not in the
 launch command. The command runs through `/bin/sh` without a login shell.
 An empty command opens an interactive `/bin/sh`.
 
-By default, the program also inherits Rex's `REX_SERVER`, `REX_SESSION`,
+Since Rex Server preview.23, terminals omit `REX_SESSION`. The launcher
+uses `rex whoami --json` with auto-start disabled and checks both block and
+session before accepting configuration. Older servers supply the session ID
+directly. By default, the program inherits Rex's `REX_SERVER`, `REX_SESSION`,
 and `REX_BLOCK` variables when the server supplies them. If you have installed
 Rex integration or startup hooks for your programs, they may tell the program
 about the terminal and how to drive Rex. A process running as you may be able
@@ -160,6 +197,16 @@ pack cannot identify a leftover window. No launch config can be recovered
 from an abandoned pipe. Lifecycle locks are per exact name and are retained
 in the state root so a waiter cannot acquire a different inode.
 
+A fresh start or provision refuses an occupied name with exit 73. `launch`
+can fill a matching reservation; a fresh launch refuses a running agent.
+A normal relaunch verifies ownership before replacing the block. `stop`
+can release an unused reservation immediately. A nonfresh start or provision
+can reclaim one after 128 seconds without a state update. This is a local
+timeout, not a controller lease. If a controller died during creation, the
+next nonfresh attempt checks the receipt and live process. A verified running
+agent with a ready receipt keeps the name. A pending launcher can be cleaned
+up without adopting a tab by label.
+
 After a server restart, the pack will not drive a restored block with a
 new server instance or a replacement child PID. It creates a fresh block
 in a fresh city session instead. Rex restores saved sessions by default,
@@ -167,6 +214,38 @@ but a restored layout does not prove that its programs or every tab belong
 to the pack. You may see two sessions labelled `GC <city>`; inspect the old
 one before removing its tabs. If you tested a pre-release version keyed by
 hostname, stop its sessions with that version before switching to this one.
+
+## Input and retry recovery
+
+`nudge`, `send-keys`, `interrupt` and `clear-scrollback` implement
+`input-outcome`. Delivery exits 0. A typed refusal exits 80 with one JSON
+line. A missing or dead box reports `gone`; an unreachable backend reports
+`unavailable`. A lost reply after a possible key, interrupt or clear exits
+1 because replay could cause a second action.
+
+Before paste, a dialog or ambiguous draft reports `pending_interaction`.
+Gas City backs off without charging an attempt. After a possible paste or
+Enter, an uncertain result reports `unconfirmed`. The pack writes a digest
+before paste and refuses identical retries across processes. Inspect the
+tab and queue before intervening. An empty screen cannot prove an earlier
+Enter failed.
+
+If a guard withheld Enter, a different turn may proceed once the composer
+is empty. For an uncertain submit, first reconcile the queued text against
+the agent's history. Cancel any unwanted retry before explicitly sending
+`interrupt` through the runtime. This sends Ctrl-C and may stop the program.
+The pack still blocks identical retries until a different turn completes a
+successful send. It then releases the interrupted digests, so an identical
+reminder can be sent again. There is no per-message ID on the input wire.
+At 16 retained digests the pack stops accumulating history and requires
+intervention. One extra slot allows interrupt recovery. If that fills too,
+stop and recreate the session after reconciling the queue.
+
+Older state files may have `input_pending: true` or `"unsubmitted"` with no
+digest. All text is ambiguous there. Inspect the program and reconcile or
+remove the outstanding retry **before** using `interrupt`: a successful
+interrupt clears a digest-less marker immediately. The empty-input guard
+still applies. Do not delete the state file to bypass recovery.
 
 ## Limits
 
@@ -185,15 +264,15 @@ hostname, stop its sessions with that version before switching to this one.
   UTF-8 chunks; with bracketed paste the program receives a paste group per
   chunk. Multiline or tabbed text requires bracketed paste. Canonical tty
   input is rejected for large messages rather than risking truncation.
-  Literal ESC and other terminal controls are rejected. A definite first
-  paste rejection can be retried. If a dialog stops a paste before Enter,
-  a later nudge can proceed once a recognized composer is visibly empty.
-  Known mode and shortcuts footers do not count as draft text.
-  An unknown submit result, a visible draft, or a composer whose contents
-  cannot be established still requires inspection and `interrupt` or restart.
+  Literal ESC and other terminal controls are rejected. The post-paste
+  check tolerates wrapping, trimmed line edges and blank lines. It accepts
+  a single Claude or OpenCode collapsed paste label with the expected line
+  count. A label cannot prove the underlying bytes. Changed text, multiple
+  labels, clipped output and unfamiliar rendering can withhold Enter.
 - Rex acknowledges that it queued input, not that the program read it. This
-  carrier has no fenced input or typed `input-outcome` support. Gas City
-  refuses fenced requests. Open the tab in Rex for interactive access;
+  carrier has no fenced input. Gas City refuses fenced requests. A human
+  edit or a replacement between a check and a write can still race delivery.
+  Open the tab in Rex for interactive access;
   the pack has no CLI `attach` op.
 - Attachment uses the owner and size requests of the specific block. The
   app's subscriptions to every session are not treated as viewing every tab.
@@ -225,18 +304,24 @@ hostname, stop its sessions with that version before switching to this one.
 
 ## Tests
 
-Run `python3 -m unittest` from the checkout. The tests use a fake `rex` and
-do not need a server. The live RPP gates start disposable terminals on the
-configured server, so run them with `GC_CITY`, `GC_EXEC_CITY_PATH` and
-`GC_EXEC_CITY_NAME` unset, and a private scratch `GC_EXEC_STATE_DIR`:
+From the checkout, run the offline suite and the CLI checks with a fake Rex:
 
 ```sh
-gc runtime check "$PWD/assets/gc-runtime-rex"
-gc runtime conformance --json "$PWD/assets/gc-runtime-rex"
+REX_AUTOSTART=0 python3 -B -m unittest
+REX_AUTOSTART=0 python3 -B tests/acceptance.py --gc /path/to/gc --source /path/to/matching/gascity
 ```
 
-After live tests, remove the empty test sessions using only the full IDs
-saved in the test state directory's `city.json` files.
+Omit `--source` for just `runtime check` and `runtime conformance`. With
+source, the runner also uses a Go overlay to run `TestRexPackQueue` against
+gc's exec provider and poller with a private file store. It needs a matching
+Go toolchain and cached dependencies. The CLI double provides a visible
+prompt and models process status. These checks do not test a live Rex server.
+
+`RPP-PROVISION-003` needs `observe.v1`, which this legacy-reconciler pack
+does not declare. Direct tests and the queue test cover replacement instead.
+The old `1e27045d0` checker fails `RPP-PROVISION-001` because it requires
+`exec` after every successful `provision`. Its controller still uses `start`
+with `carrier.ops`. Use a split-aware checker for the provision group.
 
 ## License
 

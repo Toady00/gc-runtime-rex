@@ -99,12 +99,36 @@ class Budget:
                 except subprocess.TimeoutExpired:
                     data = None
         finally:
-            if child is not None and child.returncode is None:
-                # Kill the group even if its leader exited while a child held the pipe.
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-            self.defer = previous
+            try:
+                if child is not None and child.returncode is None:
+                    self._terminate(child)
+            finally:
+                self.defer = previous
+
+    @staticmethod
+    def _terminate(child):
+        # Signal before reaping: a descendant may still hold the output pipe.
+        with child:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError as original:
+                if child.poll() is None:
+                    try:
+                        child.kill()
+                    except OSError as cleanup:
+                        raise original from cleanup
+                    raise
+                # Darwin reports EPERM for an unreaped, exited leader. Only
+                # discount it if reaping that leader removed the whole group.
+                try:
+                    os.killpg(child.pid, 0)
+                except ProcessLookupError:
+                    return
+                except OSError as probe:
+                    raise original from probe
+                raise
 
     @contextlib.contextmanager
     def rollback(self):
